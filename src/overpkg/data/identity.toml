@@ -1,0 +1,14 @@
+# Curated identity map. Only tools listed here migrate between managers without asking.
+# Each entry maps a canonical tool to its native name per manager, plus a smoke test.
+
+[tool.ripgrep]
+binaries = ["rg"]
+smoke = ["rg", "--version"]
+apt = "ripgrep"
+cargo = "ripgrep"
+
+[tool.fd]
+binaries = ["fd", "fdfind"]
+smoke = ["fd", "--version"]
+apt = "fd-find"
+cargo = "fd-find"
