@@ -96,7 +96,6 @@ wheels = [
 
 [[package]]
 name = "overpkg"
-version = "0.1.0.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "typer" },
@@ -124,7 +123,7 @@ requires-dist = [
     { name = "textual", marker = "extra == 'tui'", specifier = ">=0.80" },
     { name = "typer", specifier = ">=0.12" },
 ]
-provides-extras = ["tui", "gui"]
+provides-extras = ["gui", "tui"]
 
 [package.metadata.requires-dev]
 dev = [
