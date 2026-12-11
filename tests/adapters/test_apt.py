@@ -42,7 +42,7 @@ def test_adapter_metadata_and_default_construction() -> None:
 async def test_list_installed_filters_non_ii_and_sets_manual_vs_auto(tmp_path: Path) -> None:
     (tmp_path / "apt.list").write_text(fixture("apt/apt.list"), encoding="utf-8")
     (tmp_path / "golang-go:amd64.list").write_text(
-        fixture("apt/golang-go:amd64.list"), encoding="utf-8"
+        fixture("apt/golang-go_amd64.list")  # ":" is not allowed in sdists, encoding="utf-8"
     )
     runner = _make_list_runner()
 
