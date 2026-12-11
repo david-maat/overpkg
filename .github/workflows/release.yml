@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+
+      - name: Type-check
+        run: uv run pyright
+
+      - name: Run tests
+        run: uv run pytest -q
+
+      - name: Verify tag matches package version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(uv run python -c "import overpkg; print(overpkg.__version__)")"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "::error::Tag version ($GITHUB_REF_NAME -> $tag_version) does not match package version ($pkg_version) in src/overpkg/__init__.py" >&2
+            exit 1
+          fi
+          echo "Verified tag $GITHUB_REF_NAME matches package version $pkg_version"
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Smoke-test wheel in fresh venv
+        run: |
+          pkg_version="$(uv run python -c "import overpkg; print(overpkg.__version__)")"
+          tmp_venv="$(mktemp -d)"
+          trap 'rm -rf "$tmp_venv"' EXIT
+          uv venv "$tmp_venv"
+          uv pip install --python "$tmp_venv/bin/python" dist/*.whl
+          actual="$(env -C "$tmp_venv" "$tmp_venv/bin/overpkg" --version)"
+          expected="overpkg $pkg_version"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Wheel smoke test failed: expected '$expected', got '$actual'" >&2
+            exit 1
+          fi
+          echo "Wheel smoke test passed: $actual"
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/overpkg
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+
+  github-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, publish-pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          notes_file="${RUNNER_TEMP:-/tmp}/release-notes.md"
+          rm -f "$notes_file"
+
+          python3 - "$version" CHANGELOG.md "$notes_file" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version = sys.argv[1]
+          src = pathlib.Path(sys.argv[2])
+          dst = pathlib.Path(sys.argv[3])
+          if not src.is_file():
+              sys.exit(0)
+
+          header = re.compile(rf"^## \[{re.escape(version)}\](?:\s|$)")
+          stop = re.compile(r"^(?:## |\[[^\]]+\]:\s*https?://)")
+          lines = src.read_text(encoding="utf-8").splitlines()
+
+          body: list[str] = []
+          in_section = False
+          for line in lines:
+              if not in_section:
+                  if header.match(line):
+                      in_section = True
+              else:
+                  if stop.match(line):
+                      break
+                  body.append(line)
+
+          text = "\n".join(body).strip()
+          if text:
+              dst.write_text(text + "\n", encoding="utf-8")
+          PY
+
+          args=(--verify-tag --title "$GITHUB_REF_NAME")
+          # PEP 440 pre/dev releases: 1.0a1, 1.0b2, 1.0rc1, 1.0.dev0
+          if [[ "$version" =~ [0-9](a|b|rc)[0-9]+|\.dev[0-9]* ]]; then
+            args+=(--prerelease)
+          fi
+          if [ -s "$notes_file" ]; then
+            args+=(--notes-file "$notes_file")
+          else
+            args+=(--generate-notes)
+          fi
+
+          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"
