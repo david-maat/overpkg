@@ -55,12 +55,14 @@ src/overpkg/
 ## Development
 
 ```sh
-uv sync
-uv run overpkg adapters
-uv run pytest
-uv run ruff check . && uv run ruff format --check .
-uv run pyright
+just sync
+just run adapters
+just check        # lint, typecheck, and tests
+just fmt          # format and autofix lint issues
+just --list       # show all recipes
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, test fixtures, and contribution guidelines.
 
 ## Writing an adapter
 
