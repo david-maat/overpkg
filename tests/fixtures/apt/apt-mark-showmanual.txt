@@ -1,0 +1,6 @@
+adduser
+apt
+bash
+libapt-pkg7.0
+libssl3t64
+zlib1g

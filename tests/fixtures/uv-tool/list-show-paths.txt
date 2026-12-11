@@ -1,0 +1,3 @@
+graphifyy v0.9.76 (/home/user/.local/share/uv/tools/graphifyy)
+- graphify (/home/user/.local/bin/graphify)
+- graphify-mcp (/home/user/.local/bin/graphify-mcp)

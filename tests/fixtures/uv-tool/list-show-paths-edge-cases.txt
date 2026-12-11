@@ -1,0 +1,10 @@
+warning: `/home/user/.local/bin` is not on your PATH
+graphifyy v0.9.76 [extras: ollama] [CPython 3.13.5] (/home/user/.local/share/uv/tools/graphifyy)
+- graphify (/home/user/.local/bin/graphify)
+- graphify-mcp (/home/user/.local/bin/graphify-mcp)
+empty-plugin v1.2.0 (/home/user/.local/share/uv/tools/empty-plugin)
+ruff v0.6.0 [required: >=0.5.0] [with: click] (/home/user/.local/share/uv/tools/ruff)
+- ruff (/home/user/.local/bin/ruff)
+black[d] v24.10.0 (>=24.0,<25) (/home/user/.local/share/uv/tools/black)
+- black (/home/user/.local/bin/black)
+- blackd (/home/user/.local/bin/blackd)

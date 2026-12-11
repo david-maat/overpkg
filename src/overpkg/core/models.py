@@ -45,6 +45,7 @@ class Installed:
     binaries: tuple[Path, ...] = ()  # as the manager reports them, before symlink resolution
     explicit: bool = True  # apt manual vs auto, npm top-level vs dependency
     source: str | None = None  # e.g. "github:BurntSushi/ripgrep"
+    arch: str | None = None  # for managers with multi-arch installs (dpkg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,4 +118,10 @@ class AdapterFailure:
 @dataclass(frozen=True, slots=True)
 class Inventory:
     packages: tuple[Installed, ...]
+    failures: tuple[AdapterFailure, ...] = field(default=())
+
+
+@dataclass(frozen=True, slots=True)
+class OutdatedReport:
+    updates: tuple[Update, ...]
     failures: tuple[AdapterFailure, ...] = field(default=())

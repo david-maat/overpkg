@@ -1,0 +1,23 @@
+{
+  "@biomejs/biome": {
+    "current": "1.9.4",
+    "wanted": "1.9.4",
+    "latest": "2.0.0",
+    "dependent": "global",
+    "location": "/home/user/.nvm/versions/node/v24.21.0/lib/node_modules/@biomejs/biome"
+  },
+  "same-version": {
+    "current": "3.0.0",
+    "wanted": "3.0.1",
+    "latest": "3.0.0",
+    "dependent": "global",
+    "location": "/home/user/.nvm/versions/node/v24.21.0/lib/node_modules/same-version"
+  },
+  "untracked-pkg": {
+    "current": "1.0.0",
+    "wanted": "1.1.0",
+    "latest": "2.0.0",
+    "dependent": "global",
+    "location": "/home/user/.nvm/versions/node/v24.21.0/lib/node_modules/untracked-pkg"
+  }
+}

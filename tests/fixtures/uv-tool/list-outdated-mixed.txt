@@ -1,0 +1,11 @@
+warning: Ignoring invalid tool `broken-tool`
+graphifyy v0.9.76 [extras: ollama] [latest: 0.9.129]
+- graphify
+- graphify-mcp
+empty-plugin v1.2.0 [latest: 1.3.0a1]
+ruff v0.6.0
+- ruff
+my-tool v1.0.0 [latest: 2.0.0]
+- my-tool
+untracked v0.1.0 [latest: 0.2.0]
+- untracked

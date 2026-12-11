@@ -1,0 +1,3 @@
+graphifyy v0.9.76 [latest: 0.9.129]
+- graphify
+- graphify-mcp

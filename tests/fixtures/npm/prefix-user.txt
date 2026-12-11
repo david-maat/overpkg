@@ -1,0 +1,1 @@
+/home/user/.nvm/versions/node/v24.21.0

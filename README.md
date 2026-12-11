@@ -4,7 +4,23 @@ One view over every package manager on a Linux machine: list packages and binari
 across apt, npm, pip, cargo, flatpak and more, check them for updates, see which
 duplicate wins on `$PATH`, and migrate a tool from one manager to another with rollback.
 
-Status: pre-alpha skeleton. v0.1 targets a read-only CLI.
+Status: v0.1 in progress: read-only CLI.
+
+## Usage
+
+```sh
+overpkg adapters            # which managers were found
+overpkg list [NAME] [-m apt]   # installed packages across managers
+overpkg dupes               # commands on PATH more than once, and which copy wins
+overpkg outdated [-m npm]   # newer versions available (queries the network)
+```
+
+Every command takes `--json`. Supported in v0.1: apt, cargo, pipx, uv tool, npm -g, and
+unowned executables in `~/.local/bin`. apt update info is as fresh as your last `apt update`.
+Commands exit 1 when a manager could not be read, since the results are then incomplete.
+
+"Read-only" means overpkg never changes what is installed. The package managers it calls
+(npm, pipx, uv) may still write their own logs and caches when they start.
 
 ## Layout
 
@@ -39,12 +55,14 @@ src/overpkg/
 ## Development
 
 ```sh
-uv sync
-uv run overpkg adapters
-uv run pytest
-uv run ruff check . && uv run ruff format --check .
-uv run pyright
+just sync
+just run adapters
+just check        # lint, typecheck, and tests
+just fmt          # format and autofix lint issues
+just --list       # show all recipes
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, test fixtures, and contribution guidelines.
 
 ## Writing an adapter
 

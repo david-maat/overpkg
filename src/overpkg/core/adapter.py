@@ -6,7 +6,8 @@ a command runs (directly, through the root helper, or recorded for tests).
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Protocol, runtime_checkable
 
@@ -86,3 +87,41 @@ class Unsupported(Exception):
         super().__init__(f"{manager}: {op} is not supported (yet)")
         self.manager = manager
         self.op = op
+
+
+class PartialFailure(Exception):
+    """Raised by an adapter that got some results but not all of them.
+
+    The service keeps `packages`/`updates` and reports each of `errors` as a failure.
+    """
+
+    def __init__(
+        self,
+        errors: Sequence[str],
+        *,
+        packages: Sequence[Installed] = (),
+        updates: Sequence[Update] = (),
+    ) -> None:
+        super().__init__("; ".join(errors))
+        self.errors = tuple(errors)
+        self.packages = tuple(packages)
+        self.updates = tuple(updates)
+
+
+async def gather_partial[T](
+    label: str, items: Sequence[T], check: Callable[[T], Awaitable[Update | None]]
+) -> list[Update]:
+    """Run `check` for every item; raise PartialFailure if some fail, keeping the rest."""
+    results = await asyncio.gather(*(check(i) for i in items), return_exceptions=True)
+    updates: list[Update] = []
+    errors: list[str] = []
+    for res in results:
+        if isinstance(res, BaseException):
+            if not isinstance(res, Exception):
+                raise res
+            errors.append(str(res) or f"{label}: {type(res).__name__}")
+        elif res is not None:
+            updates.append(res)
+    if errors:
+        raise PartialFailure(errors, updates=updates)
+    return updates
