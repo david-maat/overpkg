@@ -1,0 +1,17 @@
+{
+  "name": "lib",
+  "dependencies": {
+    "corepack": {
+      "version": "0.36.0",
+      "overridden": false
+    },
+    "npm": {
+      "version": "11.19.0",
+      "overridden": false
+    },
+    "rust-just": {
+      "version": "1.59.0",
+      "overridden": false
+    }
+  }
+}

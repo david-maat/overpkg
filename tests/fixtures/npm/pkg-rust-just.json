@@ -1,0 +1,8 @@
+{
+  "name": "rust-just",
+  "version": "1.59.0",
+  "bin": {
+    "just": "lib/index.mjs",
+    "rust-just": "lib/index.mjs"
+  }
+}

@@ -1,0 +1,12 @@
+/.
+/usr
+/usr/bin
+/usr/lib
+/usr/share
+/usr/share/doc
+/usr/share/doc/golang-go
+/usr/share/doc/golang-go/copyright
+/usr/share/man/man1/go.1.gz
+/usr/bin/go
+/usr/bin/gofmt
+/usr/lib/go

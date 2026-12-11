@@ -1,0 +1,5 @@
+{"name":"wasm-tools","vers":"1.9.0","deps":[],"cksum":"0000","features":{},"yanked":false}
+{"name":"wasm-tools","vers":"1.245.1","deps":[],"cksum":"1111","features":{},"yanked":false}
+{"name":"wasm-tools","vers":"1.246.0","deps":[],"cksum":"2222","features":{},"yanked":false}
+{"name":"wasm-tools","vers":"1.247.0","deps":[],"cksum":"3333","features":{},"yanked":true}
+{"name":"wasm-tools","vers":"2.0.0-alpha.1","deps":[],"cksum":"4444","features":{},"yanked":false}

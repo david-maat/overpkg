@@ -1,0 +1,16 @@
+/.
+/etc
+/etc/apt
+/etc/apt/apt.conf.d
+/etc/apt/apt.conf.d/01autoremove
+/usr
+/usr/bin
+/usr/bin/apt
+/usr/bin/apt-cache
+/usr/bin/apt-cdrom
+/usr/bin/apt-config
+/usr/bin/apt-get
+/usr/bin/apt-mark
+/usr/lib
+/usr/lib/apt
+/usr/lib/apt/apt-helper

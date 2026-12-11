@@ -1,0 +1,33 @@
+{
+  "name": "lib",
+  "dependencies": {
+    "@biomejs/biome": {
+      "version": "1.9.4",
+      "overridden": false
+    },
+    "@typescript/native-preview": {
+      "version": "7.0.0-dev.20260101.1",
+      "overridden": false
+    },
+    "broken-missing": {
+      "required": "^1.0.0",
+      "missing": true
+    },
+    "broken-invalid": {
+      "invalid": "unmet peer dependency"
+    },
+    "my-linked-cli": {
+      "version": "0.2.0",
+      "resolved": "file:../../../../home/user/src/my-linked-cli",
+      "overridden": false
+    },
+    "no-bin-pkg": {
+      "version": "1.0.0",
+      "overridden": false
+    }
+  },
+  "problems": [
+    "missing: broken-missing@^1.0.0, required by lib",
+    "invalid: broken-invalid"
+  ]
+}
