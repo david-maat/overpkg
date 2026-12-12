@@ -29,7 +29,7 @@ type Failed = Callable[[BaseException], None]
 class AsyncRunner(QObject):
     """Owns one background thread with an asyncio loop. Create once per window."""
 
-    _finished = Signal(object, object, object)  # (callback, result, error)
+    _finished = Signal(object, object, object, object)  # (future, callback, result, error)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -37,6 +37,7 @@ class AsyncRunner(QObject):
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
         self._pending: set[Future[Any]] = set()
+        self._pending_lock = threading.Lock()
         self._shut_down = False
         self._finished.connect(self._deliver)
 
@@ -55,17 +56,21 @@ class AsyncRunner(QObject):
             return await work()
 
         fut = asyncio.run_coroutine_threadsafe(wrapped(), self._loop)
-        self._pending.add(fut)
+        with self._pending_lock:
+            self._pending.add(fut)
 
         def report(f: Future[Any]) -> None:
-            self._pending.discard(f)
+            # Runs on the worker thread. The future stays pending until `_deliver` has run
+            # its callback on the GUI thread, so `busy` never reads False while a result is
+            # still queued in the Qt event loop.
             if f.cancelled() or self._shut_down:
+                self._forget(f)
                 return
             exc = f.exception()
             if exc is not None:
-                self._finished.emit(on_error, None, exc)
+                self._finished.emit(f, on_error, None, exc)
             else:
-                self._finished.emit(on_done, f.result(), None)
+                self._finished.emit(f, on_done, f.result(), None)
 
         fut.add_done_callback(report)
         return fut
@@ -80,7 +85,12 @@ class AsyncRunner(QObject):
 
     @property
     def busy(self) -> bool:
-        return bool(self._pending)
+        with self._pending_lock:
+            return bool(self._pending)
+
+    def _forget(self, fut: Future[Any]) -> None:
+        with self._pending_lock:
+            self._pending.discard(fut)
 
     def shutdown(self, timeout: float = 5.0) -> None:
         """Cancel outstanding tasks, wait for their cleanup, stop the loop and close it.
@@ -111,7 +121,8 @@ class AsyncRunner(QObject):
         if not self._thread.is_alive() and not self._loop.is_closed():
             self._loop.close()
 
-    def _deliver(self, callback: Any, result: object, error: object) -> None:
+    def _deliver(self, fut: Future[Any], callback: Any, result: object, error: object) -> None:
+        self._forget(fut)
         if error is not None:
             if callback is not None:
                 callback(error)

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The GUI follows the new overpkg design: a sidebar (machine card, Installed, Updates,
+  Duplicates and Migrate with live counts, Settings) replaces the tab bar, menu and
+  toolbar. Each page pairs its list with an inspector panel: package details, the update
+  queue, a side-by-side comparison of duplicate copies, and a migration summary.
+- Migrations are reviewed inline (execution plan, preflight checks, root approval notice)
+  and applied with "Apply migration" instead of a confirmation dialog.
+
+### Added
+
+- GUI Settings page: dark, light or system theme; comfortable or compact table density;
+  scan on launch. Settings are stored in `~/.config/overpkg/overpkg.ini`.
+- GUI filters: package status (up to date, update, duplicate), update size (major, minor,
+  patch), and a `/` shortcut to focus the search box.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added

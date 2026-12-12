@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ["QT_QPA_PLATFORM"] = "offscreen"  # also when the session exports wayland/xcb
 pytest.importorskip("PySide6.QtWidgets")
 
 
@@ -20,3 +20,11 @@ def small_curated_map(monkeypatch: pytest.MonkeyPatch) -> None:
         },
     }
     monkeypatch.setattr("overpkg.views.migration.load_curated", lambda: curated)
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the GUI's QSettings (theme, density, scan on launch) out of the user's config."""
+    from PySide6.QtCore import QSettings
+
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(tmp_path))
