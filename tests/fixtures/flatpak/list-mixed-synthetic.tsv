@@ -1,0 +1,6 @@
+org.gimp.GIMP	3.2.8	stable	x86_64	flathub	system
+org.gimp.GIMP	3.2.6	stable	x86_64	flathub	user
+org.gimp.GIMP	3.2.9-beta	beta	x86_64	flathub-beta	user
+com.spotify.Client	1.2.45	stable	x86_64	flathub	user
+org.example.Nightly		master	x86_64	flathub-beta	user
+org.example.CustomApp	1.0.0	stable	x86_64	custom-remote	extra

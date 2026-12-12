@@ -4,15 +4,57 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import cast
+from typing import ClassVar, cast
 
-from overpkg.core.adapter import CommandResult, Runner
-from overpkg.core.adapters import CommandAdapter
-from overpkg.core.models import Cap, Installed, Scope, Update
+from overpkg.core.adapter import CommandResult, Runner, Unsupported
+from overpkg.core.adapters import CommandAdapter, _steps
+from overpkg.core.models import Cap, Installed, Op, Scope, Step, StepResult, Update
 from overpkg.core.runner import CommandFailed
 from overpkg.core.semver import is_newer
+
+NAME_RE = re.compile(r"(?:@[A-Za-z0-9][A-Za-z0-9._~-]{0,100}/)?[A-Za-z0-9][A-Za-z0-9._~-]{0,100}")
+VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
+
+
+def _is_writable(path: Path) -> bool:
+    """Return whether the current user has write access to `path`."""
+    return os.access(path, os.W_OK)
+
+
+class NpmSystemPrefix(Unsupported):
+    """Raised when npm's global prefix is not writable by the current user."""
+
+    def __init__(self, prefix: Path, op: str = "mutate") -> None:
+        msg = (
+            f"npm: global prefix {prefix} is not writable by you; "
+            "set a user prefix (npm config set prefix ~/.local) to let overpkg "
+            "manage npm -g packages"
+        )
+        Exception.__init__(self, msg)
+        self.manager = "npm"
+        self.op = op
+        self.prefix = prefix
+
+
+def _argv(step: Step) -> list[str]:
+    """Validate `step` and build the fixed `npm` argv template."""
+    if step.manager != NpmAdapter.id:
+        raise ValueError(f"{NpmAdapter.id}: cannot build argv for {step.manager!r}")
+    op = _steps.check_op(NpmAdapter.id, step.op)
+    name = _steps.check_name(NpmAdapter.id, NAME_RE, step.name)
+    version = _steps.check_version(NpmAdapter.id, step.version, VERSION_RE)
+    match op:
+        case "install":
+            spec = f"{name}@{version}" if version is not None else name
+            return ["npm", "install", "-g", spec]
+        case "upgrade":
+            return ["npm", "install", "-g", f"{name}@latest"]
+        case "remove":
+            return ["npm", "uninstall", "-g", name]
 
 
 def _parse_json_object(result: CommandResult, label: str) -> dict[str, object]:
@@ -70,18 +112,21 @@ def _extract_binaries(prefix: Path, pkg_name: str, raw_pkg_json: str) -> tuple[P
 
 
 class NpmAdapter(CommandAdapter):
-    id = "npm"
-    command = "npm"
-    caps = Cap.LIST | Cap.OUTDATED
+    id: str = "npm"
+    command: ClassVar[str] = "npm"
+    caps: Cap = Cap.LIST | Cap.OUTDATED | Cap.UPGRADE | Cap.INSTALL | Cap.REMOVE
 
     def __init__(
         self,
         *,
         read_text: Callable[[Path], str] = Path.read_text,
         home: Path | None = None,
+        writable: Callable[[Path], bool] = _is_writable,
     ) -> None:
         self._read_text = read_text
         self._home = home
+        self._writable = writable
+        self._prefix: Path | None = None
 
     def _scope_for(self, prefix: Path) -> Scope:
         home = self._home if self._home is not None else Path.home()
@@ -103,6 +148,7 @@ class NpmAdapter(CommandAdapter):
         if not prefix_str:
             raise ValueError("npm prefix -g returned empty output")
         prefix = Path(prefix_str)
+        self._prefix = prefix
         scope = self._scope_for(prefix)
 
         ls_res = await runner.run(["npm", "ls", "-g", "--json", "--depth=0"])
@@ -189,3 +235,70 @@ class NpmAdapter(CommandAdapter):
                     continue
             updates.append(Update(package=installed, latest=latest))
         return updates
+
+    def plan(
+        self, op: Op, name: str, version: str | None = None, *, scope: Scope | None = None
+    ) -> list[Step]:
+        """Validate inputs and plan a single user-level `npm -g` mutation."""
+        checked_op = _steps.check_op(self.id, op)
+        checked_name = _steps.check_name(self.id, NAME_RE, name)
+        checked_version = _steps.check_version(self.id, version, VERSION_RE)
+        if self._prefix is not None and not self._writable(self._prefix):
+            raise NpmSystemPrefix(self._prefix, checked_op)
+        return [
+            Step(
+                manager=self.id,
+                op=checked_op,
+                name=checked_name,
+                version=checked_version,
+                scope=Scope.USER,
+                needs_root=False,
+            )
+        ]
+
+    async def execute(self, step: Step, runner: Runner) -> StepResult:
+        """Verify the global prefix is user-writable, then run the `npm -g` mutation."""
+        if step.manager != self.id:
+            raise ValueError(f"{self.id}: cannot execute step for {step.manager!r}")
+        if step.needs_root:
+            raise ValueError(f"{self.id}: steps never require root")
+        argv = _argv(step)
+
+        prefix_res = await runner.run(["npm", "prefix", "-g"], root=False)
+        if prefix_res.returncode != 0:
+            stderr = (
+                prefix_res.stderr
+                if prefix_res.stderr.strip()
+                else f"npm: failed to determine global prefix (exit {prefix_res.returncode})"
+            )
+            return StepResult(
+                step=step,
+                ok=False,
+                returncode=prefix_res.returncode,
+                stdout=prefix_res.stdout,
+                stderr=stderr,
+            )
+        prefix_str = prefix_res.stdout.strip()
+        if not prefix_str:
+            return StepResult(
+                step=step,
+                ok=False,
+                returncode=-1,
+                stdout=prefix_res.stdout,
+                stderr="npm: `npm prefix -g` returned empty output",
+            )
+
+        prefix = Path(prefix_str)
+        self._prefix = prefix
+        if not self._writable(prefix):
+            return StepResult(
+                step=step,
+                ok=False,
+                returncode=-1,
+                stderr=str(NpmSystemPrefix(prefix, step.op)),
+            )
+        return await _steps.run_step(step, argv, runner)
+
+    def inverse(self, step: Step, before: Installed | None) -> list[Step]:
+        """Build rollback steps for a completed `npm -g` step."""
+        return _steps.default_inverse(step, before)

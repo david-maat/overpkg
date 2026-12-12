@@ -1,0 +1,7 @@
+nano:
+  Installed: 8.4-1+deb13u1
+  Candidate: 8.4-1+deb13u1
+  Version table:
+ *** 8.4-1+deb13u1 500
+        500 http://deb.debian.org/debian trixie/main amd64 Packages
+        100 /var/lib/dpkg/status

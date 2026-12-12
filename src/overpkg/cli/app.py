@@ -166,5 +166,16 @@ def _echo_json(data: object) -> None:
     typer.echo(json.dumps(data, indent=2))
 
 
+def _register_subcommands() -> None:
+    from overpkg.cli import frontends, migrate, upgrade
+
+    upgrade.register(app)
+    migrate.register(app)
+    frontends.register(app)
+
+
+_register_subcommands()
+
+
 def main() -> None:
     app()

@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from overpkg.core.adapter import Adapter
-from overpkg.core.adapters.npm import NpmAdapter
-from overpkg.core.models import Cap, Installed, Scope, Update
+from overpkg.core.adapter import Adapter, Unsupported
+from overpkg.core.adapters.npm import NpmAdapter, NpmSystemPrefix, _argv
+from overpkg.core.models import Cap, Installed, Op, Scope, Step, StepResult, Update
 from overpkg.core.runner import CommandFailed
 from tests.fakes import RecordingRunner, fixture, pkg
 
@@ -29,7 +29,8 @@ def test_adapter_metadata_and_no_arg_construction() -> None:
     assert isinstance(adapter, Adapter)
     assert adapter.id == "npm"
     assert adapter.command == "npm"
-    assert adapter.caps == (Cap.LIST | Cap.OUTDATED)
+    assert adapter.caps == (Cap.LIST | Cap.OUTDATED | Cap.UPGRADE | Cap.INSTALL | Cap.REMOVE)
+    assert Cap.SIMULATE not in adapter.caps
 
 
 async def test_list_installed_real_fixtures_user_scope() -> None:
@@ -348,3 +349,226 @@ async def test_outdated_ignores_older_latest_tag() -> None:
     )
     installed = Installed("npm", "demo", "2.0.0-beta.1", Scope.USER)
     assert await NpmAdapter().outdated([installed], runner) == []
+
+
+@pytest.mark.parametrize(
+    ("op", "name", "version", "expected_argv"),
+    [
+        ("install", "typescript", None, ["npm", "install", "-g", "typescript"]),
+        ("install", "typescript", "5.8.0", ["npm", "install", "-g", "typescript@5.8.0"]),
+        ("install", "@angular/cli", "19.1.0", ["npm", "install", "-g", "@angular/cli@19.1.0"]),
+        ("upgrade", "typescript", None, ["npm", "install", "-g", "typescript@latest"]),
+        ("upgrade", "typescript", "5.8.0", ["npm", "install", "-g", "typescript@latest"]),
+        ("remove", "typescript", None, ["npm", "uninstall", "-g", "typescript"]),
+        ("remove", "typescript", "5.8.0", ["npm", "uninstall", "-g", "typescript"]),
+    ],
+)
+def test_plan_and_argv_for_every_op(
+    op: Op, name: str, version: str | None, expected_argv: list[str]
+) -> None:
+    adapter = NpmAdapter()
+    steps = adapter.plan(op, name, version)
+    assert steps == [
+        Step(
+            manager="npm",
+            op=op,
+            name=name,
+            version=version,
+            scope=Scope.USER,
+            needs_root=False,
+        )
+    ]
+    assert _argv(steps[0]) == expected_argv
+
+
+@pytest.mark.parametrize("name", ["typescript", "@angular/cli", "npm", "corepack"])
+def test_plan_accepts_valid_names(name: str) -> None:
+    steps = NpmAdapter().plan("install", name)
+    assert len(steps) == 1
+    assert steps[0].name == name
+    assert steps[0].scope is Scope.USER
+    assert steps[0].needs_root is False
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "-g",
+        "--prefix=/",
+        "a b",
+        "x;y",
+        "",
+        "../x",
+        "@scope/../x",
+        "@/x",
+        "a" * 102,
+        "@" + "a" * 102 + "/pkg",
+    ],
+)
+def test_plan_and_argv_reject_invalid_names(bad_name: str) -> None:
+    adapter = NpmAdapter()
+    with pytest.raises(ValueError):
+        adapter.plan("install", bad_name)
+    with pytest.raises(ValueError):
+        _argv(Step("npm", "install", bad_name, None, Scope.USER, needs_root=False))
+
+
+@pytest.mark.parametrize("bad_version", ["1.0 x", "-1", ">=1", "", "1" * 65])
+def test_plan_and_argv_reject_invalid_versions(bad_version: str) -> None:
+    adapter = NpmAdapter()
+    with pytest.raises(ValueError):
+        adapter.plan("install", "typescript", bad_version)
+    with pytest.raises(ValueError):
+        _argv(Step("npm", "install", "typescript", bad_version, Scope.USER, needs_root=False))
+
+
+async def test_execute_runs_prefix_check_then_mutation_without_root() -> None:
+    adapter = NpmAdapter(writable=lambda p: True)
+    step = adapter.plan("install", "@angular/cli", "19.1.0")[0]
+    runner = RecordingRunner()
+    runner.add(["npm", "prefix", "-g"], f"{USER_PREFIX}\n")
+    expected_mut = ("npm", "install", "-g", "@angular/cli@19.1.0")
+    runner.add(expected_mut, stdout="added 1 package\n")
+
+    res = await adapter.execute(step, runner)
+
+    assert runner.calls == [(("npm", "prefix", "-g"), False), (expected_mut, False)]
+    assert res == StepResult(
+        step=step,
+        ok=True,
+        returncode=0,
+        stdout="added 1 package\n",
+        stderr="",
+    )
+
+
+async def test_execute_nonzero_exit_returns_failed_step_result() -> None:
+    adapter = NpmAdapter(writable=lambda p: True)
+    step = adapter.plan("remove", "typescript")[0]
+    runner = RecordingRunner()
+    runner.add(["npm", "prefix", "-g"], f"{USER_PREFIX}\n")
+    expected_mut = ("npm", "uninstall", "-g", "typescript")
+    runner.add(expected_mut, stdout="", returncode=1, stderr="npm error code EACCES\n")
+
+    res = await adapter.execute(step, runner)
+
+    assert runner.calls == [(("npm", "prefix", "-g"), False), (expected_mut, False)]
+    assert res.ok is False
+    assert res.returncode == 1
+    assert res.stderr == "npm error code EACCES\n"
+
+
+async def test_execute_rejects_needs_root_or_wrong_manager() -> None:
+    adapter = NpmAdapter(writable=lambda p: True)
+    runner = RecordingRunner()
+
+    root_step = Step("npm", "install", "typescript", None, Scope.USER, needs_root=True)
+    with pytest.raises(ValueError):
+        await adapter.execute(root_step, runner)
+
+    wrong_mgr_step = Step("uv-tool", "install", "typescript", None, Scope.USER, needs_root=False)
+    with pytest.raises(ValueError):
+        await adapter.execute(wrong_mgr_step, runner)
+
+    assert runner.calls == []
+
+
+def test_inverse_steps() -> None:
+    adapter = NpmAdapter()
+
+    install_step = adapter.plan("install", "typescript", "5.8.0")[0]
+    assert adapter.inverse(install_step, None) == [
+        Step("npm", "remove", "typescript", None, Scope.USER, needs_root=False)
+    ]
+
+    before = pkg("typescript", manager="npm", version="5.7.0")
+    remove_step = adapter.plan("remove", "typescript")[0]
+    assert adapter.inverse(remove_step, before) == [
+        Step("npm", "install", "typescript", "5.7.0", Scope.USER, needs_root=False)
+    ]
+
+    upgrade_step = adapter.plan("upgrade", "typescript")[0]
+    assert adapter.inverse(upgrade_step, before) == [
+        Step("npm", "install", "typescript", "5.7.0", Scope.USER, needs_root=False)
+    ]
+    assert adapter.inverse(upgrade_step, None) == []
+
+
+async def test_plan_raises_system_prefix_after_list_installed_saw_non_writable_prefix() -> None:
+    runner = RecordingRunner()
+    runner.add(["npm", "prefix", "-g"], fixture("npm/prefix-user.txt"))
+    runner.add(["npm", "ls", "-g", "--json", "--depth=0"], fixture("npm/ls-g.json"))
+
+    adapter = NpmAdapter(read_text=_fake_reader({}), home=USER_HOME, writable=lambda p: False)
+    await adapter.list_installed(runner)
+
+    with pytest.raises(NpmSystemPrefix) as exc_info:
+        adapter.plan("install", "typescript")
+
+    err = exc_info.value
+    assert isinstance(err, Unsupported)
+    assert err.manager == "npm"
+    assert err.op == "install"
+    assert str(err) == (
+        f"npm: global prefix {USER_PREFIX} is not writable by you; "
+        "set a user prefix (npm config set prefix ~/.local) to let overpkg "
+        "manage npm -g packages"
+    )
+
+
+async def test_plan_succeeds_after_list_installed_saw_writable_prefix() -> None:
+    runner = RecordingRunner()
+    runner.add(["npm", "prefix", "-g"], fixture("npm/prefix-user.txt"))
+    runner.add(["npm", "ls", "-g", "--json", "--depth=0"], fixture("npm/ls-g.json"))
+
+    adapter = NpmAdapter(read_text=_fake_reader({}), home=USER_HOME, writable=lambda p: True)
+    await adapter.list_installed(runner)
+
+    steps = adapter.plan("install", "typescript")
+    assert steps == [Step("npm", "install", "typescript", None, Scope.USER, needs_root=False)]
+
+
+async def test_execute_refuses_non_writable_prefix_without_running_mutation() -> None:
+    adapter = NpmAdapter(writable=lambda p: False)
+    step = adapter.plan("install", "typescript")[0]
+    runner = RecordingRunner()
+    runner.add(["npm", "prefix", "-g"], "/usr/local\n")
+
+    res = await adapter.execute(step, runner)
+
+    assert runner.calls == [(("npm", "prefix", "-g"), False)]
+    assert res.ok is False
+    assert res.returncode == -1
+    assert res.stderr == (
+        "npm: global prefix /usr/local is not writable by you; "
+        "set a user prefix (npm config set prefix ~/.local) to let overpkg "
+        "manage npm -g packages"
+    )
+
+
+async def test_execute_fails_when_npm_prefix_fails_without_running_mutation() -> None:
+    adapter = NpmAdapter(writable=lambda p: True)
+    step = adapter.plan("install", "typescript")[0]
+    runner = RecordingRunner()
+    runner.add(["npm", "prefix", "-g"], "", returncode=2, stderr="npm ERR! broken config\n")
+
+    res = await adapter.execute(step, runner)
+
+    assert runner.calls == [(("npm", "prefix", "-g"), False)]
+    assert res.ok is False
+    assert res.returncode == 2
+    assert "broken config" in res.stderr
+
+
+async def test_execute_fails_when_npm_prefix_is_empty_without_running_mutation() -> None:
+    adapter = NpmAdapter(writable=lambda p: True)
+    step = adapter.plan("install", "typescript")[0]
+    runner = RecordingRunner()
+    runner.add(["npm", "prefix", "-g"], "   \n")
+
+    res = await adapter.execute(step, runner)
+
+    assert runner.calls == [(("npm", "prefix", "-g"), False)]
+    assert res.ok is False
+    assert res.returncode == -1
+    assert "empty" in res.stderr

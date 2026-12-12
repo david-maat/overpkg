@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `overpkg upgrade`: plan, simulate (apt), confirm and run upgrades across managers, with
+  `--dry-run`, `--yes` and `--json`.
+- Install, upgrade and remove support for apt, cargo, pipx, uv tool and npm -g.
+- New adapters: flatpak (user and system installations), snap, go install and mise.
+- Root helper (`python -I -m overpkg.helper`) started via sudo or pkexec. It accepts only
+  validated steps for apt, snap and system flatpak, re-checks apt names against the exact
+  installed or available package, and runs fixed commands with a clean environment. It
+  refuses to start when any file it would import is writable by a non-root user
+  (override for development: `OVERPKG_ALLOW_UNTRUSTED_HELPER=1`).
+- Migration of curated tools between managers (`overpkg migrate`), with a smoke test of
+  the new copy by absolute path, automatic rollback on failure, a SQLite journal that
+  records each step before it runs, `overpkg journal` and `overpkg undo` (also for
+  interrupted or failed migrations). Refuses when the new copy would be off PATH
+  (`--allow-off-path`) or when removing the old copy would remove other packages
+  (`--allow-removing-dependents`).
+- Curated identity map expanded to 25 common CLI tools.
+- Textual TUI (`overpkg tui`, `tui` extra) and PySide6 GUI (`overpkg gui`, `gui` extra).
+
+### Changed
+
+- The `gui` extra now depends on `pyside6-essentials` instead of the full `pyside6`.
+- `Adapter.plan()` gained an optional keyword-only `scope` argument; adapters may define
+  `target_for(pkg)` to name one exact installed instance (apt `name:arch`, flatpak ref).
+- `Installed` gained an optional `branch` field (flatpak).
+
+### Known limitations
+
+- Root steps need overpkg installed system-wide and root-owned; a .deb with a polkit policy
+  is planned for v0.4.
+- With pkexec (the GUI), cancelling a running root step is noticed by the helper only when
+  it next writes output, because pkexec does not forward signals.
+- Undo cannot tell a migration's install apart from an identical install made by another
+  program in the moment between the final check and the install.
+- Packages that apt removed as side effects (only with `--allow-removing-dependents`) are
+  not restored by undo.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

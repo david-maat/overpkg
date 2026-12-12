@@ -8,9 +8,9 @@ from typing import Any
 import pytest
 
 from overpkg.core.adapter import Adapter, PartialFailure
-from overpkg.core.adapters.pipx import PipxAdapter, _is_newer, _parse_version
+from overpkg.core.adapters.pipx import PipxAdapter, _argv, _is_newer, _parse_version
 from overpkg.core.http import HttpError
-from overpkg.core.models import Cap, Installed, Scope, Update
+from overpkg.core.models import Cap, Installed, Op, Scope, Step, StepResult, Update
 from overpkg.core.runner import CommandFailed
 from tests.fakes import RecordingRunner, fixture, pkg
 
@@ -22,7 +22,8 @@ def test_adapter_metadata_and_no_arg_construction() -> None:
     assert isinstance(adapter, Adapter)
     assert adapter.id == "pipx"
     assert adapter.command == "pipx"
-    assert adapter.caps == (Cap.LIST | Cap.OUTDATED)
+    assert adapter.caps == (Cap.LIST | Cap.OUTDATED | Cap.UPGRADE | Cap.INSTALL | Cap.REMOVE)
+    assert Cap.SIMULATE not in adapter.caps
 
 
 async def test_list_installed_real_fixture() -> None:
@@ -378,3 +379,131 @@ def test_pep440_equality_not_newer(a: str, b: str) -> None:
 def test_pep440_invalid_version_raises() -> None:
     with pytest.raises(ValueError, match="invalid PEP 440 version"):
         _parse_version("not-a-version")
+
+
+@pytest.mark.parametrize(
+    ("op", "name", "version", "expected_argv"),
+    [
+        ("install", "ansible-core", None, ["pipx", "install", "ansible-core"]),
+        (
+            "install",
+            "ansible-core",
+            "2.18.0",
+            ["pipx", "install", "--force", "ansible-core==2.18.0"],
+        ),
+        ("upgrade", "ansible-core", None, ["pipx", "upgrade", "ansible-core"]),
+        ("upgrade", "ansible-core", "2.18.1", ["pipx", "upgrade", "ansible-core"]),
+        ("remove", "ansible-core", None, ["pipx", "uninstall", "ansible-core"]),
+        ("remove", "ansible-core", "2.18.0", ["pipx", "uninstall", "ansible-core"]),
+    ],
+)
+def test_plan_step_fields_and_argv(
+    op: Op, name: str, version: str | None, expected_argv: list[str]
+) -> None:
+    adapter = PipxAdapter()
+    steps = adapter.plan(op, name, version)
+    assert steps == [Step("pipx", op, name, version, Scope.USER, needs_root=False)]
+    assert steps[0].scope is Scope.USER
+    assert steps[0].needs_root is False
+    assert _argv(steps[0]) == expected_argv
+
+
+@pytest.mark.parametrize("name", ["ansible-core", "zope.interface", "Black", "a", "a" * 100])
+def test_plan_accepts_typical_package_names(name: str) -> None:
+    adapter = PipxAdapter()
+    step = adapter.plan("install", name)[0]
+    assert step.name == name
+    assert _argv(step) == ["pipx", "install", name]
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    ["-v", "--index-url=x", "a b", "x;y", "", "../x", "a/b", "a" * 101],
+)
+def test_plan_and_argv_reject_invalid_names(bad_name: str) -> None:
+    adapter = PipxAdapter()
+    with pytest.raises(ValueError, match="pipx:"):
+        adapter.plan("install", bad_name)
+    bad_step = Step("pipx", "install", bad_name, None, Scope.USER, needs_root=False)
+    with pytest.raises(ValueError, match="pipx:"):
+        _argv(bad_step)
+
+
+@pytest.mark.parametrize("bad_version", ["1.0 x", "-1", ">=1", "", "1" * 65])
+def test_plan_and_argv_reject_invalid_versions(bad_version: str) -> None:
+    adapter = PipxAdapter()
+    with pytest.raises(ValueError, match="pipx:"):
+        adapter.plan("install", "ansible-core", bad_version)
+    bad_step = Step("pipx", "install", "ansible-core", bad_version, Scope.USER, needs_root=False)
+    with pytest.raises(ValueError, match="pipx:"):
+        _argv(bad_step)
+
+
+async def test_execute_maps_exit_codes_and_never_uses_root() -> None:
+    adapter = PipxAdapter()
+
+    ok_step = adapter.plan("install", "Black", "24.10.0")[0]
+    ok_argv = _argv(ok_step)
+    ok_runner = RecordingRunner()
+    ok_runner.add(ok_argv, stdout="installed package black 24.10.0", returncode=0)
+
+    ok_result = await adapter.execute(ok_step, ok_runner)
+    assert ok_runner.calls == [(tuple(ok_argv), False)]
+    assert ok_result == StepResult(
+        step=ok_step,
+        ok=True,
+        returncode=0,
+        stdout="installed package black 24.10.0",
+        stderr="",
+    )
+
+    fail_step = adapter.plan("upgrade", "Black")[0]
+    fail_argv = _argv(fail_step)
+    fail_runner = RecordingRunner()
+    fail_runner.add(fail_argv, returncode=101, stderr="Fatal error from pip")
+
+    fail_result = await adapter.execute(fail_step, fail_runner)
+    assert fail_runner.calls == [(tuple(fail_argv), False)]
+    assert fail_result == StepResult(
+        step=fail_step,
+        ok=False,
+        returncode=101,
+        stdout="",
+        stderr="Fatal error from pip",
+    )
+
+
+async def test_execute_rejects_needs_root_and_wrong_manager() -> None:
+    adapter = PipxAdapter()
+    runner = RecordingRunner()
+
+    root_step = Step("pipx", "install", "Black", None, Scope.USER, needs_root=True)
+    with pytest.raises(ValueError, match="root"):
+        await adapter.execute(root_step, runner)
+
+    other_step = Step("cargo", "install", "Black", None, Scope.USER, needs_root=False)
+    with pytest.raises(ValueError, match="cargo"):
+        await adapter.execute(other_step, runner)
+
+    assert runner.calls == []
+
+
+def test_inverse_for_install_remove_and_upgrade() -> None:
+    adapter = PipxAdapter()
+    before = pkg("Black", "pipx", "1.2.3")
+
+    install_step = adapter.plan("install", "Black", "24.10.0")[0]
+    assert adapter.inverse(install_step, None) == [
+        Step("pipx", "remove", "Black", None, Scope.USER, needs_root=False)
+    ]
+
+    remove_step = adapter.plan("remove", "Black")[0]
+    assert adapter.inverse(remove_step, before) == [
+        Step("pipx", "install", "Black", "1.2.3", Scope.USER, needs_root=False)
+    ]
+
+    upgrade_step = adapter.plan("upgrade", "Black")[0]
+    rollback = adapter.inverse(upgrade_step, before)
+    assert rollback == [Step("pipx", "install", "Black", "1.2.3", Scope.USER, needs_root=False)]
+    assert _argv(rollback[0]) == ["pipx", "install", "--force", "Black==1.2.3"]
+    assert adapter.inverse(upgrade_step, None) == []

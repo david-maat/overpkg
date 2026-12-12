@@ -1,0 +1,60 @@
+{
+  "node": [
+    {
+      "version": "22.11.0",
+      "requested_version": "22",
+      "install_path": "/home/user/.local/share/mise/installs/node/22.11.0",
+      "source": {
+        "type": "mise.toml",
+        "path": "/home/user/.config/mise/config.toml"
+      },
+      "installed": true,
+      "active": true
+    },
+    {
+      "version": "20.18.1",
+      "install_path": "/home/user/.local/share/mise/installs/node/20.18.1",
+      "installed": true,
+      "active": false
+    }
+  ],
+  "aqua:BurntSushi/ripgrep": [
+    {
+      "version": "14.1.1",
+      "requested_version": "latest",
+      "install_path": "/home/user/.local/share/mise/installs/aqua-BurntSushi-ripgrep/14.1.1",
+      "source": {
+        "type": "mise.toml",
+        "path": "/home/user/.config/mise/config.toml"
+      },
+      "installed": true,
+      "active": true
+    }
+  ],
+  "python": [
+    {
+      "version": "3.13.1",
+      "requested_version": "3.13",
+      "install_path": "/home/user/.local/share/mise/installs/python/3.13.1",
+      "source": {
+        "type": "mise.toml",
+        "path": "/home/user/work/app/mise.toml"
+      },
+      "installed": true,
+      "active": true
+    }
+  ],
+  "npm:@biomejs/biome": [
+    {
+      "version": "1.9.4",
+      "requested_version": "1.9",
+      "install_path": "/home/user/.local/share/mise/installs/npm-biomejs-biome/1.9.4",
+      "source": {
+        "type": "mise.toml",
+        "path": "/home/user/.config/mise/config.toml"
+      },
+      "installed": true,
+      "active": true
+    }
+  ]
+}

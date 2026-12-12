@@ -1,0 +1,8 @@
+/home/user/go/bin/baz: go1.26.4
+	path	github.com/foo/bar/v2/cmd/baz
+	mod	github.com/foo/bar/v2	v2.3.1	h1:abcdef1234567890abcdef1234567890abcdef12345=
+	dep	github.com/BurntSushi/toml	v1.6.0	h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk=
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	GOARCH=amd64
+	build	GOOS=linux

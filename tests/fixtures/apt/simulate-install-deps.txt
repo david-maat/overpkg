@@ -1,0 +1,18 @@
+NOTE: This is only a simulation!
+      apt-get needs root privileges for real execution.
+      Keep also in mind that locking is deactivated,
+      so don't depend on the relevance to the real current situation!
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following additional packages will be installed:
+  libpcre2-8-0 libsimdutf15
+The following NEW packages will be installed:
+  libpcre2-8-0 libsimdutf15 ripgrep
+0 upgraded, 3 newly installed, 0 to remove and 0 not upgraded.
+Inst libpcre2-8-0 (10.45-1 Debian:13/stable [amd64])
+Inst libsimdutf15 (6.2.0-1 Debian:13/stable [amd64])
+Inst ripgrep (14.1.1-1 Debian:13/stable [amd64])
+Conf libpcre2-8-0 (10.45-1 Debian:13/stable [amd64])
+Conf libsimdutf15 (6.2.0-1 Debian:13/stable [amd64])
+Conf ripgrep (14.1.1-1 Debian:13/stable [amd64])
