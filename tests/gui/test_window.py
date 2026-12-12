@@ -12,8 +12,7 @@ pytest.importorskip("PySide6.QtWidgets")
 from collections.abc import Callable, Iterator
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QStandardItemModel
-from PySide6.QtWidgets import QComboBox, QLineEdit, QPushButton, QTableView, QTabWidget, QTreeView
+from PySide6.QtWidgets import QComboBox, QLineEdit, QPushButton, QStackedWidget, QTableView
 
 from overpkg.core.events import EventSink
 from overpkg.core.models import Installed, Inventory, OutdatedReport, Scope, Update
@@ -60,7 +59,7 @@ def make_window(qtbot) -> Iterator[Callable[..., tuple[MainWindow, FakeService]]
         window = MainWindow(factory)
         qtbot.addWidget(window)
         created.append((window, list((holds or {}).values())))
-        qtbot.waitUntil(lambda: window.tabs.isEnabled() and not window.runner.busy, timeout=3000)
+        qtbot.waitUntil(lambda: window.pages.isEnabled() and not window.runner.busy, timeout=3000)
         return window, holder[0]
 
     yield _build
@@ -82,34 +81,32 @@ def _check_updates(window: MainWindow, names: set[str]) -> None:
 def test_initial_load_populates_tabs_and_status(make_window):
     window, _ = make_window()
 
-    tabs = window.findChild(QTabWidget, "tabs")
-    assert tabs is not None
-    assert [tabs.tabText(i) for i in range(tabs.count())] == [
-        "Packages",
-        "Updates",
-        "Duplicates",
-        "Migrate",
+    pages = window.findChild(QStackedWidget, "pages")
+    assert pages is not None
+    assert [pages.widget(i).objectName() for i in range(pages.count())] == [
+        "installed_page",
+        "updates_page",
+        "duplicates_page",
+        "migrate_tab",
+        "settings_page",
     ]
+    assert window.current_page() == "installed"
     assert window.findChild(QTableView, "packages_view") is not None
     assert window.findChild(QTableView, "updates_view") is not None
-    assert window.findChild(QTreeView, "dupes_view") is not None
     assert window.findChild(MigrateTab, "migrate_tab") is not None
 
     assert window.packages_model.rowCount() == 4
     assert window.updates_model.rowCount() == 3
 
-    dupes_view = window.findChild(QTreeView, "dupes_view")
-    assert dupes_view is not None
-    dupes_model = dupes_view.model()
-    assert isinstance(dupes_model, QStandardItemModel)
-    assert dupes_model.rowCount() == 1
-    top = dupes_model.item(0, 0)
-    assert top is not None
-    assert top.text() == "rg"
-    assert top.rowCount() == 2
-    assert top.child(0, 0).text().startswith("★ ")
-    assert "cargo" in top.child(0, 1).text()
-    assert "apt" in top.child(1, 1).text()
+    dupes = window.duplicates_page.dupes
+    assert [d.command for d in dupes] == ["rg"]
+    assert dupes[0].winner.manager == "cargo"
+    assert [c.manager for c in dupes[0].shadowed] == ["apt"]
+
+    counts = {k: b.count.text() for k, b in window.sidebar.buttons.items()}
+    assert counts["installed"] == "4"
+    assert counts["updates"] == "3"
+    assert counts["duplicates"] == "1"
 
     status = window.statusBar().currentMessage()
     assert "4 packages" in status
@@ -250,7 +247,7 @@ def test_refresh_preserves_manager_and_handles_error(qtbot, monkeypatch, make_wi
 
     prev_calls = len(fake.calls)
     window.refresh()
-    qtbot.waitUntil(lambda: window.tabs.isEnabled(), timeout=3000)
+    qtbot.waitUntil(lambda: window.pages.isEnabled(), timeout=3000)
     assert len(fake.calls) > prev_calls
     assert manager.currentData() == "apt"
     assert window.packages_proxy.rowCount() == 2
@@ -265,7 +262,7 @@ def test_refresh_preserves_manager_and_handles_error(qtbot, monkeypatch, make_wi
     window.refresh()
     qtbot.waitUntil(lambda: window.last_error is not None, timeout=3000)
     assert "refresh failed" in window.statusBar().currentMessage()
-    assert window.tabs.isEnabled()
+    assert window.pages.isEnabled()
 
 
 def test_broken_journal_keeps_status_and_logs(qtbot, make_window):
@@ -288,7 +285,7 @@ def test_upgrade_selects_exact_flatpak_user_instance(qtbot, make_window):
         window.updates_model.headerData(i, Qt.Orientation.Horizontal)
         for i in range(window.updates_model.columnCount())
     ]
-    assert headers == ["Name", "Manager", "Scope", "Arch", "Current", "Latest"]
+    assert headers == ["Package", "Manager", "Installed", "Available", ""]
 
     user_indexes = [i for i, row in enumerate(window.updates_model.rows) if row.scope == "user"]
     assert len(user_indexes) == 1
@@ -420,6 +417,7 @@ def test_operation_guard_idle_after_cancelled_confirm(qtbot, make_window):
     assert window.upgrade_button.isEnabled()
 
     # Also verify undo acquires the guard before confirm and releases when cancelled.
+    qtbot.waitUntil(lambda: window.migrate_tab.journal_model.rowCount() > 0, timeout=3000)
     window.migrate_tab.journal_view.selectRow(0)
     seen_active: list[str | None] = []
 
@@ -500,16 +498,19 @@ def test_stale_refresh_does_not_overwrite_newer_refresh(qtbot, make_window):
     finally:
         first_gate.set()
 
-    qtbot.waitUntil(lambda: window.tabs.isEnabled() and not window.runner.busy, timeout=3000)
+    qtbot.waitUntil(lambda: window.pages.isEnabled() and not window.runner.busy, timeout=3000)
     assert [r.name for r in window.packages_model.rows] == ["newpkg-a", "newpkg-b"]
     assert "2 packages" in window.statusBar().currentMessage()
 
 
 def test_migrate_triggers_full_window_refresh(qtbot, make_window):
     window, fake = make_window()
-    window.migrate_tab.confirm = lambda _p, _t, _b, _c: True
 
     window.migrate_tab.plan()
+    qtbot.waitUntil(
+        lambda: window.migrate_tab.in_review and not window.operations.busy, timeout=3000
+    )
+    window.migrate_tab.apply()
     qtbot.waitUntil(
         lambda: (
             "migrate" in fake.called()
@@ -517,15 +518,18 @@ def test_migrate_triggers_full_window_refresh(qtbot, make_window):
         ),
         timeout=3000,
     )
-    qtbot.waitUntil(lambda: window.tabs.isEnabled() and not window.runner.busy, timeout=3000)
+    qtbot.waitUntil(lambda: window.pages.isEnabled() and not window.runner.busy, timeout=3000)
     assert not window.operations.busy
 
 
 def test_failed_migrate_logs_error_and_refreshes_window(qtbot, make_window):
     window, fake = make_window(fail_migrate=ValueError("x"))
-    window.migrate_tab.confirm = lambda _p, _t, _b, _c: True
 
     window.migrate_tab.plan()
+    qtbot.waitUntil(
+        lambda: window.migrate_tab.in_review and not window.operations.busy, timeout=3000
+    )
+    window.migrate_tab.apply()
     qtbot.waitUntil(
         lambda: (
             "migrate" in fake.called()
@@ -533,13 +537,14 @@ def test_failed_migrate_logs_error_and_refreshes_window(qtbot, make_window):
         ),
         timeout=3000,
     )
-    qtbot.waitUntil(lambda: window.tabs.isEnabled() and not window.runner.busy, timeout=3000)
+    qtbot.waitUntil(lambda: window.pages.isEnabled() and not window.runner.busy, timeout=3000)
     assert "Error: x" in window.migrate_tab.migrate_log.toPlainText()
     assert not window.operations.busy
 
 
 def test_undo_triggers_full_window_refresh(qtbot, make_window):
     window, fake = make_window()
+    qtbot.waitUntil(lambda: window.migrate_tab.journal_model.rowCount() > 0, timeout=3000)
     window.migrate_tab.journal_view.selectRow(0)
     window.migrate_tab.confirm = lambda _p, _t, _b, _c: True
 
@@ -551,12 +556,13 @@ def test_undo_triggers_full_window_refresh(qtbot, make_window):
         ),
         timeout=3000,
     )
-    qtbot.waitUntil(lambda: window.tabs.isEnabled() and not window.runner.busy, timeout=3000)
+    qtbot.waitUntil(lambda: window.pages.isEnabled() and not window.runner.busy, timeout=3000)
     assert not window.operations.busy
 
 
 def test_failed_undo_logs_error_and_refreshes_window(qtbot, make_window):
     window, fake = make_window(fail_rollback=ValueError("undo boom"))
+    qtbot.waitUntil(lambda: window.migrate_tab.journal_model.rowCount() > 0, timeout=3000)
     window.migrate_tab.journal_view.selectRow(0)
     window.migrate_tab.confirm = lambda _p, _t, _b, _c: True
 
@@ -568,7 +574,7 @@ def test_failed_undo_logs_error_and_refreshes_window(qtbot, make_window):
         ),
         timeout=3000,
     )
-    qtbot.waitUntil(lambda: window.tabs.isEnabled() and not window.runner.busy, timeout=3000)
+    qtbot.waitUntil(lambda: window.pages.isEnabled() and not window.runner.busy, timeout=3000)
     assert "Error: undo boom" in window.migrate_tab.migrate_log.toPlainText()
     assert not window.operations.busy
 
@@ -613,8 +619,11 @@ def test_progress_dialog_cannot_be_dismissed_while_running(qtbot, make_window):
 
 def test_migration_outcome_survives_refresh(qtbot, make_window):
     window, fake = make_window()
-    window.migrate_tab.confirm = lambda _p, _t, _b, _ok: True
     window.migrate_tab.plan()
+    qtbot.waitUntil(
+        lambda: window.migrate_tab.in_review and not window.operations.busy, timeout=3000
+    )
+    window.migrate_tab.apply()
     qtbot.waitUntil(lambda: fake.called().count("inventory") == 2, timeout=3000)
     qtbot.waitUntil(lambda: not window.runner.busy, timeout=3000)
     status = window.statusBar().currentMessage()

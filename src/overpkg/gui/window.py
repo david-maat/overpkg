@@ -1,9 +1,8 @@
-"""PySide6 main window for overpkg.
+"""PySide6 main window for overpkg, laid out after the overpkg Figma design.
 
-Layout: a central `QTabWidget` with four tabs — Packages (searchable/filterable table),
-Updates (checkable table with upgrade workflow), Duplicates (PATH shadow tree), and
-Migrate (delegated to `overpkg.gui.migrate.MigrateTab`) — plus a File menu, toolbar and
-status bar.
+A fixed sidebar (brand, machine card, workspace navigation, Settings) switches a
+`QStackedWidget` of pages: Installed, Updates, Duplicates, Migrate
+(`overpkg.gui.migrate.MigrateTab`) and Settings. The look comes from `overpkg.gui.theme`.
 
 All `ServiceAPI` work runs off the Qt main thread through `AsyncRunner` (see
 `overpkg.gui.worker`), and progress events arrive on the GUI thread via `EventBridge`.
@@ -15,21 +14,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import override
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import (
-    QAbstractItemView,
-    QComboBox,
-    QHBoxLayout,
-    QLineEdit,
-    QMainWindow,
-    QPushButton,
-    QTableView,
-    QTabWidget,
-    QTreeView,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
+from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QPushButton, QStackedWidget, QWidget
 from shiboken6 import isValid
 
 from overpkg.core.events import Event
@@ -45,8 +32,15 @@ from overpkg.core.models import (
 from overpkg.gui import ServiceFactory
 from overpkg.gui.dialogs import ProgressDialog, ask_review
 from overpkg.gui.migrate import MigrateTab
-from overpkg.gui.models import RowFilterProxy, RowTableModel, package_columns, update_columns
+from overpkg.gui.models import RowFilterProxy, RowTableModel
+from overpkg.gui.pages.duplicates import DuplicatesPage
+from overpkg.gui.pages.installed import InstalledPage, InstalledRow, build_installed_rows
+from overpkg.gui.pages.settings import SettingsPage, app_settings
+from overpkg.gui.pages.updates import UpdatesPage
+from overpkg.gui.theme import resolve_theme, sans_font, stylesheet, theme_manager
+from overpkg.gui.widgets import Sidebar
 from overpkg.gui.worker import AsyncRunner, EventBridge
+from overpkg.views.migration import migration_candidates
 from overpkg.views.plans import (
     OperationGuard,
     PlanRow,
@@ -102,25 +96,23 @@ def _result_line(row: ResultRow) -> str:
     return f"{row.index}. [{row.status}] {row.op} {row.name} ({row.manager}){detail}"
 
 
-def _configure_table(view: QTableView) -> None:
-    """Apply consistent read-only row-selection and sorting defaults to a table view."""
-    view.setSortingEnabled(True)
-    # Enabling sorting applies the header's default indicator (descending); start A→Z.
-    view.sortByColumn(0, Qt.SortOrder.AscendingOrder)
-    view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-    view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    view.setAlternatingRowColors(True)
-    view.verticalHeader().setVisible(False)
-    view.horizontalHeader().setStretchLastSection(True)
+PAGE_KEYS = ("installed", "updates", "duplicates", "migrate", "settings")
 
 
 class MainWindow(QMainWindow):
-    """Top-level desktop window showing inventory, updates, duplicates and migrations."""
+    """Top-level desktop window: sidebar navigation over the workspace pages."""
 
-    def __init__(self, factory: ServiceFactory, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        factory: ServiceFactory,
+        parent: QWidget | None = None,
+        *,
+        settings: QSettings | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("overpkg")
-        self.resize(1000, 700)
+        self.resize(1320, 820)
+        self.setMinimumSize(1080, 640)
 
         self.bridge = EventBridge(self)
         self.service: ServiceAPI = factory(self.bridge)
@@ -138,137 +130,136 @@ class MainWindow(QMainWindow):
         self._close_pending = False
         self._result_note = ""  # last operation outcome, kept visible across the refresh
 
-        self._setup_actions()
+        self.settings_page = SettingsPage(settings if settings is not None else app_settings())
+        self.settings_page.setObjectName("settings_page")
+        self._apply_theme(self.settings_page.theme)
+        theme_manager().set_compact(self.settings_page.compact)
 
-        self.tabs = QTabWidget(self)
-        self.tabs.setObjectName("tabs")
-        self.setCentralWidget(self.tabs)
+        self.sidebar = Sidebar(self)
+        self.pages = QStackedWidget(self)
+        self.pages.setObjectName("pages")
 
-        self.tabs.addTab(self._build_packages_tab(), "Packages")
-        self.tabs.addTab(self._build_updates_tab(), "Updates")
-        self.tabs.addTab(self._build_dupes_tab(), "Duplicates")
-
+        self.installed_page = InstalledPage(self)
+        self.installed_page.setObjectName("installed_page")
+        self.updates_page = UpdatesPage(self)
+        self.updates_page.setObjectName("updates_page")
+        self.duplicates_page = DuplicatesPage(self)
+        self.duplicates_page.setObjectName("duplicates_page")
         self.migrate_tab = MigrateTab(self.service, self.runner, self, guard=self.operations)
         self.migrate_tab.setObjectName("migrate_tab")
-        self.migrate_tab.status_message.connect(self._show_outcome)
-        self.migrate_tab.changed.connect(self.refresh)
-        self.tabs.addTab(self.migrate_tab, "Migrate")
+
+        self._pages: dict[str, QWidget] = {
+            "installed": self.installed_page,
+            "updates": self.updates_page,
+            "duplicates": self.duplicates_page,
+            "migrate": self.migrate_tab,
+            "settings": self.settings_page,
+        }
+        for key in PAGE_KEYS:
+            self.pages.addWidget(self._pages[key])
+
+        central = QWidget(self)
+        central.setObjectName("central")
+        layout = QHBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.sidebar)
+        layout.addWidget(self.pages, stretch=1)
+        self.setCentralWidget(central)
+        self.statusBar().setSizeGripEnabled(False)
+
+        self._setup_actions()
+        self._connect_pages()
+        self.show_page("installed")
 
         self.operations.subscribe(self._on_operations_changed)
-        self.refresh()
+        if self.settings_page.scan_on_launch:
+            self.refresh()
+        else:
+            self.statusBar().showMessage("Scan on launch is off — press Rescan to load packages")
+
+    # --- page aliases (kept for callers and tests) --------------------------------------
+
+    @property
+    def packages_model(self) -> RowTableModel[InstalledRow]:
+        return self.installed_page.packages_model
+
+    @property
+    def packages_proxy(self) -> RowFilterProxy:
+        return self.installed_page.packages_proxy
+
+    @property
+    def updates_model(self) -> RowTableModel[UpdateChoice]:
+        return self.updates_page.updates_model
+
+    @property
+    def upgrade_button(self) -> QPushButton:
+        return self.updates_page.upgrade_button
+
+    # --- setup --------------------------------------------------------------------------
 
     def _setup_actions(self) -> None:
-        """Create Refresh and Quit actions and place them in the File menu and toolbar."""
+        """Window-wide shortcuts: Refresh (F5 / Ctrl+R) and Quit (Ctrl+Q)."""
         refresh_action = QAction("Refresh", self)
         refresh_action.setShortcuts(
             [QKeySequence(QKeySequence.StandardKey.Refresh), QKeySequence("Ctrl+R")]
         )
         refresh_action.triggered.connect(self.refresh)
+        self.addAction(refresh_action)
 
         quit_action = QAction("Quit", self)
         quit_action.setShortcut(QKeySequence("Ctrl+Q"))
         quit_action.triggered.connect(self.close)
+        self.addAction(quit_action)
 
-        file_menu = self.menuBar().addMenu("File")
-        file_menu.addAction(refresh_action)
-        file_menu.addAction(quit_action)
+    def _connect_pages(self) -> None:
+        self.sidebar.navigate.connect(self.show_page)
+        self.installed_page.rescan_requested.connect(self.refresh)
+        self.installed_page.compare_requested.connect(self._compare)
+        self.installed_page.migrate_requested.connect(self._start_migration)
+        self.updates_page.check_requested.connect(self.refresh)
+        self.updates_page.upgrade_requested.connect(self.upgrade)
+        self.duplicates_page.rescan_requested.connect(self.refresh)
+        self.duplicates_page.migrate_requested.connect(self._start_migration)
+        self.migrate_tab.status_message.connect(self._show_outcome)
+        self.migrate_tab.changed.connect(self.refresh)
+        self.settings_page.theme_changed.connect(self._apply_theme)
+        self.settings_page.density_changed.connect(theme_manager().set_compact)
 
-        toolbar = self.addToolBar("Main")
-        toolbar.addAction(refresh_action)
-        toolbar.addAction(quit_action)
+    def show_page(self, key: str) -> None:
+        """Switch to page `key` (one of PAGE_KEYS) and highlight it in the sidebar."""
+        self.pages.setCurrentWidget(self._pages[key])
+        self.sidebar.set_current(key)
 
-    def _build_packages_tab(self) -> QWidget:
-        """Build the Packages tab with search box, manager filter and sortable table."""
-        tab = QWidget(self)
-        layout = QVBoxLayout(tab)
+    def current_page(self) -> str:
+        current = self.pages.currentWidget()
+        return next(k for k, w in self._pages.items() if w is current)
 
-        self.packages_model = RowTableModel(package_columns(), parent=self)
-        self.packages_proxy = RowFilterProxy(
-            text_of=lambda r: r.name,
-            manager_of=lambda r: r.manager,
-            parent=self,
-        )
-        self.packages_proxy.setSourceModel(self.packages_model)
+    def _apply_theme(self, choice: str) -> None:
+        palette = resolve_theme(choice)
+        theme_manager().set_palette(palette)
+        self.setFont(sans_font(12))
+        self.setStyleSheet(stylesheet(palette))
 
-        controls = QHBoxLayout()
-        self.search_edit = QLineEdit(tab)
-        self.search_edit.setObjectName("search")
-        self.search_edit.setPlaceholderText("Filter by name")
-        self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.textChanged.connect(self.packages_proxy.set_text)
-        controls.addWidget(self.search_edit, stretch=1)
+    def _compare(self, command: str) -> None:
+        self.show_page("duplicates")
+        self.duplicates_page.select(command)
 
-        self.manager_combo = QComboBox(tab)
-        self.manager_combo.setObjectName("manager")
-        self.manager_combo.addItem("All managers", None)
-        self.manager_combo.currentIndexChanged.connect(self._on_manager_changed)
-        controls.addWidget(self.manager_combo)
-        layout.addLayout(controls)
-
-        self.packages_view = QTableView(tab)
-        self.packages_view.setObjectName("packages_view")
-        self.packages_view.setModel(self.packages_proxy)
-        _configure_table(self.packages_view)
-        layout.addWidget(self.packages_view)
-        return tab
-
-    def _build_updates_tab(self) -> QWidget:
-        """Build the Updates tab with checkable table, select-all toggle and upgrade button."""
-        tab = QWidget(self)
-        layout = QVBoxLayout(tab)
-
-        self.updates_model = RowTableModel(update_columns(), checkable=True, parent=self)
-        self.updates_proxy = RowFilterProxy(parent=self)
-        self.updates_proxy.setSourceModel(self.updates_model)
-
-        controls = QHBoxLayout()
-        self.select_all_button = QPushButton("Select all", tab)
-        self.select_all_button.setObjectName("select_all")
-        self.select_all_button.clicked.connect(self._toggle_select_all)
-        controls.addWidget(self.select_all_button)
-
-        self.upgrade_button = QPushButton("Upgrade selected…", tab)
-        self.upgrade_button.setObjectName("upgrade_button")
-        self.upgrade_button.clicked.connect(self.upgrade)
-        controls.addWidget(self.upgrade_button)
-        controls.addStretch()
-        layout.addLayout(controls)
-
-        self.updates_view = QTableView(tab)
-        self.updates_view.setObjectName("updates_view")
-        self.updates_view.setModel(self.updates_proxy)
-        _configure_table(self.updates_view)
-        layout.addWidget(self.updates_view)
-
-        self.updates_model.dataChanged.connect(self._sync_select_all_label)
-        self.updates_model.modelReset.connect(self._sync_select_all_label)
-        return tab
-
-    def _build_dupes_tab(self) -> QWidget:
-        """Build the Duplicates tab showing shadowed executables per command."""
-        tab = QWidget(self)
-        layout = QVBoxLayout(tab)
-
-        self.dupes_model = QStandardItemModel(self)
-        self.dupes_model.setHorizontalHeaderLabels(["Path", "Owner"])
-
-        self.dupes_view = QTreeView(tab)
-        self.dupes_view.setObjectName("dupes_view")
-        self.dupes_view.setModel(self.dupes_model)
-        self.dupes_view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.dupes_view.header().setStretchLastSection(True)
-        layout.addWidget(self.dupes_view)
-        return tab
+    def _start_migration(self, manager: str, name: str) -> None:
+        self.show_page("migrate")
+        if not self.migrate_tab.select_package(manager, name):
+            self.statusBar().showMessage(f"No curated migration for {name} ({manager})")
 
     def _on_operations_changed(self) -> None:
-        """Keep the upgrade button in sync with the guard and finish a deferred close."""
+        """Keep the update action in sync with the guard and finish a deferred close."""
         if not isValid(self):
             return
-        self.upgrade_button.setEnabled(not self.operations.busy)
-        self.upgrade_button.setToolTip(self.operations.reason)
+        self.updates_page.set_busy(self.operations.busy, self.operations.reason)
         if self._close_pending and not self.operations.busy:
             self._close_pending = False
             QTimer.singleShot(0, self.close)
+
+    # --- refresh ------------------------------------------------------------------------
 
     def refresh(self) -> None:
         """Fetch inventory, adapters, duplicates and outdated packages on the worker thread."""
@@ -277,7 +268,7 @@ class MainWindow(QMainWindow):
         self._refresh_generation += 1
         generation = self._refresh_generation
         self._refresh_depth += 1
-        self.tabs.setEnabled(False)
+        self.pages.setEnabled(False)
         self.statusBar().showMessage("Loading…")
 
         async def load() -> _Snapshot:
@@ -296,25 +287,32 @@ class MainWindow(QMainWindow):
     def _end_refresh(self) -> None:
         self._refresh_depth = max(0, self._refresh_depth - 1)
         if self._refresh_depth == 0:
-            self.tabs.setEnabled(True)
+            self.pages.setEnabled(True)
 
     def _apply_snapshot(self, snap: _Snapshot, generation: int) -> None:
-        """Populate all models and status bar from a completed refresh snapshot."""
+        """Populate every page, the sidebar counts and the status bar from a snapshot."""
         try:
             if generation != self._refresh_generation:
                 return
-            pkg_rows = [PackageRow.from_installed(p) for p in snap.inventory.packages]
-            self.packages_model.set_rows(pkg_rows)
-            self._refill_managers(sorted({p.manager for p in snap.inventory.packages}))
+            packages = [PackageRow.from_installed(p) for p in snap.inventory.packages]
+            choices = [UpdateChoice(u) for u in snap.outdated.updates]
+            dupes = [DupeRow.from_resolution(r) for r in snap.dupes]
+            migratable = {
+                (c.manager, c.name)
+                for c in migration_candidates(snap.inventory.packages, available=snap.available)
+            }
 
-            update_choices = [UpdateChoice(u) for u in snap.outdated.updates]
-            self.updates_model.set_rows(update_choices)
-
-            self._refill_dupes([DupeRow.from_resolution(r) for r in snap.dupes])
+            self.installed_page.load(build_installed_rows(packages, choices, dupes, migratable))
+            self.updates_page.load(choices)
+            self.duplicates_page.load(dupes, migratable)
             self.migrate_tab.load(snap.inventory, snap.available)
 
+            self.sidebar.set_count("installed", len(packages))
+            self.sidebar.set_count("updates", len(choices), accent=True)
+            self.sidebar.set_count("duplicates", len(dupes))
+
             self.failures = _dedupe_failures(snap.inventory.failures, snap.outdated.failures)
-            status = _status_text(len(pkg_rows), len(update_choices), self.failures)
+            status = _status_text(len(packages), len(choices), self.failures)
             if self._result_note:
                 status = f"{self._result_note} — {status}"
             self.statusBar().showMessage(status)
@@ -338,52 +336,11 @@ class MainWindow(QMainWindow):
         self.last_error = exc
         self.statusBar().showMessage(f"Error: {describe_error(exc)}")
 
-    def _refill_managers(self, managers: Sequence[str]) -> None:
-        """Repopulate the manager filter combo while preserving the active selection if valid."""
-        current = self.manager_combo.currentData()
-        was_blocked = self.manager_combo.blockSignals(True)
-        try:
-            self.manager_combo.clear()
-            self.manager_combo.addItem("All managers", None)
-            for manager in managers:
-                self.manager_combo.addItem(manager, manager)
-            index = self.manager_combo.findData(current)
-            self.manager_combo.setCurrentIndex(index if index >= 0 else 0)
-        finally:
-            self.manager_combo.blockSignals(was_blocked)
-        self.packages_proxy.set_manager(self.manager_combo.currentData())
-
-    def _refill_dupes(self, dupes: Sequence[DupeRow]) -> None:
-        """Populate the duplicates tree with one top-level command item per shadowed binary."""
-        self.dupes_model.removeRows(0, self.dupes_model.rowCount())
-        for dupe in dupes:
-            top = QStandardItem(dupe.command)
-            top.appendRow(
-                [QStandardItem(f"★ {dupe.winner.path}"), QStandardItem(dupe.winner.owner_label)]
-            )
-            for copy in dupe.shadowed:
-                top.appendRow([QStandardItem(copy.path), QStandardItem(copy.owner_label)])
-            self.dupes_model.appendRow([top, QStandardItem("")])
-        self.dupes_view.expandAll()
-
-    def _on_manager_changed(self, _index: int) -> None:
-        self.packages_proxy.set_manager(self.manager_combo.currentData())
-
-    def _toggle_select_all(self) -> None:
-        all_checked = bool(self.updates_model.rows) and len(
-            self.updates_model.checked_rows()
-        ) == len(self.updates_model.rows)
-        self.updates_model.set_all_checked(not all_checked)
-
-    def _sync_select_all_label(self) -> None:
-        all_checked = bool(self.updates_model.rows) and len(
-            self.updates_model.checked_rows()
-        ) == len(self.updates_model.rows)
-        self.select_all_button.setText("Select none" if all_checked else "Select all")
+    # --- upgrades -----------------------------------------------------------------------
 
     def upgrade(self) -> None:
         """Plan, simulate, confirm and execute upgrades for the checked update rows."""
-        choices = self.updates_model.checked_rows()
+        choices = self.updates_page.checked_choices()
         if not choices:
             self.statusBar().showMessage("Select updates first")
             return
