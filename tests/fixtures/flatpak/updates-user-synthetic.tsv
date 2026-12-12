@@ -1,0 +1,4 @@
+com.spotify.Client	1.2.50	stable	x86_64	flathub
+org.example.Nightly		master	x86_64	flathub-beta
+org.gimp.GIMP	3.2.10-beta	beta	x86_64	flathub-beta
+org.uninstalled.Ghost	9.9.9	stable	x86_64	flathub

@@ -12,9 +12,9 @@ from typing import ClassVar, cast
 
 from overpkg.core import http
 from overpkg.core.adapter import Runner, gather_partial
-from overpkg.core.adapters import CommandAdapter
+from overpkg.core.adapters import CommandAdapter, _steps
 from overpkg.core.http import FetchText, HttpError
-from overpkg.core.models import Cap, Installed, Scope, Update
+from overpkg.core.models import Cap, Installed, Op, Scope, Step, StepResult, Update
 from overpkg.core.semver import SemVer, parse_semver
 
 _CRATES_IO_INDEX = "https://index.crates.io"
@@ -27,6 +27,26 @@ _CRATES_IO_SOURCES = frozenset(
 _MAX_CONCURRENCY = 8
 
 _INSTALL_KEY_RE = re.compile(r"^(?P<name>\S+)\s+(?P<version>\S+)\s+\((?P<source>.+)\)$")
+
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+VERSION_RE = re.compile(r"[0-9][A-Za-z0-9.+-]{0,63}")
+
+
+def _argv(step: Step) -> list[str]:
+    """Re-validate `step` and build the fixed cargo argv template."""
+    op = _steps.check_op("cargo", step.op)
+    name = _steps.check_name("cargo", NAME_RE, step.name)
+    version = _steps.check_version("cargo", step.version, VERSION_RE)
+    match op:
+        case "install":
+            cmd = ["cargo", "install", "--locked", name]
+            if version is not None:
+                cmd.extend(["--version", version])
+            return cmd
+        case "upgrade":
+            return ["cargo", "install", "--locked", name]
+        case "remove":
+            return ["cargo", "uninstall", name]
 
 
 def _index_url(name: str) -> str:
@@ -145,9 +165,9 @@ def _read_crates2_text(path: Path) -> str | None:
 
 
 class CargoAdapter(CommandAdapter):
-    id: ClassVar[str] = "cargo"
+    id: str = "cargo"
     command: ClassVar[str] = "cargo"
-    caps: ClassVar[Cap] = Cap.LIST | Cap.OUTDATED
+    caps: Cap = Cap.LIST | Cap.OUTDATED | Cap.UPGRADE | Cap.INSTALL | Cap.REMOVE
 
     def __init__(
         self,
@@ -201,3 +221,26 @@ class CargoAdapter(CommandAdapter):
             return None
 
         return await gather_partial("cargo", targets, check_one)
+
+    def plan(
+        self, op: Op, name: str, version: str | None = None, *, scope: Scope | None = None
+    ) -> list[Step]:
+        """Validate inputs and plan one user-level cargo mutation step."""
+        checked_op = _steps.check_op(self.id, op)
+        checked_name = _steps.check_name(self.id, NAME_RE, name)
+        checked_version = _steps.check_version(self.id, version, VERSION_RE)
+        return [
+            Step(self.id, checked_op, checked_name, checked_version, Scope.USER, needs_root=False)
+        ]
+
+    async def execute(self, step: Step, runner: Runner) -> StepResult:
+        """Execute one validated user-level cargo step without root privileges."""
+        if step.manager != self.id:
+            raise ValueError(f"{self.id}: step belongs to {step.manager!r}")
+        if step.needs_root:
+            raise ValueError(f"{self.id}: user-level steps must not require root")
+        return await _steps.run_step(step, _argv(step), runner)
+
+    def inverse(self, step: Step, before: Installed | None) -> list[Step]:
+        """Return rollback steps for `step` given the pre-mutation package state."""
+        return _steps.default_inverse(step, before)

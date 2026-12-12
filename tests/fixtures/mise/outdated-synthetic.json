@@ -1,0 +1,24 @@
+{
+  "node": {
+    "name": "node",
+    "requested": "22",
+    "current": "22.11.0",
+    "latest": "22.12.0",
+    "bump": null,
+    "source": {
+      "type": "mise.toml",
+      "path": "/home/user/.config/mise/config.toml"
+    }
+  },
+  "aqua:BurntSushi/ripgrep": {
+    "name": "aqua:BurntSushi/ripgrep",
+    "requested": "latest",
+    "current": "14.1.1",
+    "latest": "14.1.2",
+    "bump": null,
+    "source": {
+      "type": "mise.toml",
+      "path": "/home/user/.config/mise/config.toml"
+    }
+  }
+}

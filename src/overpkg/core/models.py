@@ -45,7 +45,8 @@ class Installed:
     binaries: tuple[Path, ...] = ()  # as the manager reports them, before symlink resolution
     explicit: bool = True  # apt manual vs auto, npm top-level vs dependency
     source: str | None = None  # e.g. "github:BurntSushi/ripgrep"
-    arch: str | None = None  # for managers with multi-arch installs (dpkg)
+    arch: str | None = None  # for managers with multi-arch installs (dpkg, flatpak)
+    branch: str | None = None  # flatpak branch ("stable", "beta"); with arch, one exact ref
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,3 +126,103 @@ class Inventory:
 class OutdatedReport:
     updates: tuple[Update, ...]
     failures: tuple[AdapterFailure, ...] = field(default=())
+
+
+# --- v0.2: plans and execution -------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Plan:
+    """An ordered list of steps plus what simulation said about them.
+
+    `simulations` holds one SimResult per manager that declares Cap.SIMULATE, keyed by
+    manager id; it is empty until `Service.simulate` fills it. A frontend shows the plan,
+    asks for confirmation, then hands it to `Service.execute`.
+    """
+
+    steps: tuple[Step, ...]
+    simulations: tuple[tuple[str, SimResult], ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def needs_root(self) -> bool:
+        return any(s.needs_root for s in self.steps)
+
+    @property
+    def ok(self) -> bool:
+        return all(sim.ok for _, sim in self.simulations)
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionReport:
+    """Results in step order. Execution stops at the first failed step; the rest are skipped."""
+
+    results: tuple[StepResult, ...]
+    skipped: tuple[Step, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.skipped and all(r.ok for r in self.results)
+
+
+# --- v0.3: migration, journal, rollback ----------------------------------------------
+
+
+type MigrationState = Literal["planned", "running", "done", "failed", "rolled-back"]
+
+
+@dataclass(frozen=True, slots=True)
+class MigrationPlan:
+    """Move one curated tool from one manager to another.
+
+    Order is always: install on `to_manager`, smoke-test, then remove from `source`.
+    If anything after the install fails, rollback runs `rollback_steps`.
+    """
+
+    tool: str  # canonical id from the curated identity map, e.g. "ripgrep"
+    source: Installed  # the instance being replaced
+    to_manager: str
+    to_name: str  # native package name on to_manager
+    install: Plan
+    remove: Plan
+    smoke: tuple[str, ...]  # argv; argv[0] is run by the new copy's absolute path
+    rollback_steps: tuple[Step, ...]
+    # Explicit user overrides, set by a frontend before `Service.migrate`:
+    allow_extra_changes: bool = False  # removing the source may also remove other packages
+    allow_off_path: bool = False  # remove the source even if the new copy is not on PATH
+
+
+@dataclass(frozen=True, slots=True)
+class JournalEntry:
+    id: int
+    created: str  # ISO-8601 UTC
+    tool: str
+    from_manager: str
+    from_name: str
+    from_version: str
+    to_manager: str
+    to_name: str
+    state: MigrationState
+    steps_done: tuple[Step, ...] = ()
+    error: str | None = None
+    # A step that was dispatched but whose result was never recorded (crash, interrupt) or
+    # that failed; its effect is unknown until checked against a fresh inventory.
+    pending: Step | None = None
+    # True: install steps succeeded and a fresh inventory confirmed the destination present.
+    # False: install did not confirm creation. None: unknown (journal written before schema v3).
+    created_target: bool | None = None
+    # Exact identity of the source instance (schema v4); None on entries written before v4.
+    from_scope: Scope | None = None
+    from_arch: str | None = None
+    from_branch: str | None = None
+    from_source: str | None = None
+    # Observed destination version once confirmed installed (schema v4); None if unrecorded.
+    to_version: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MigrationResult:
+    entry: JournalEntry
+    report: ExecutionReport
+    smoke_ok: bool | None = None  # None when the smoke test did not run
+    warnings: tuple[str, ...] = ()  # e.g. the command is no longer found on PATH

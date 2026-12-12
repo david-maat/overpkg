@@ -16,7 +16,7 @@ dependencies = ["typer>=0.12"]
 
 [project.optional-dependencies]
 tui = ["textual>=0.80"]
-gui = ["pyside6>=6.7"]
+gui = ["pyside6-essentials>=6.7"]
 
 [project.scripts]
 overpkg = "overpkg.cli.app:main"
@@ -29,9 +29,21 @@ pipx = "overpkg.core.adapters.pipx:PipxAdapter"
 uv-tool = "overpkg.core.adapters.uv_tool:UvToolAdapter"
 npm = "overpkg.core.adapters.npm:NpmAdapter"
 localbin = "overpkg.core.adapters.localbin:LocalBinAdapter"
+flatpak = "overpkg.core.adapters.flatpak:FlatpakAdapter"
+snap = "overpkg.core.adapters.snap:SnapAdapter"
+go = "overpkg.core.adapters.go:GoAdapter"
+mise = "overpkg.core.adapters.mise:MiseAdapter"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6", "pyright>=1.1.380"]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+    "pyright>=1.1.380",
+    "textual>=0.80",
+    "pyside6-essentials>=6.7",
+    "pytest-qt>=4.4",
+]
 
 [build-system]
 requires = ["hatchling>=1.26"]

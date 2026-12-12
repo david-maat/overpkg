@@ -13,15 +13,35 @@ from typing import TypeIs, cast
 
 from overpkg.core import http
 from overpkg.core.adapter import PartialFailure, Runner, gather_partial
-from overpkg.core.adapters import CommandAdapter
+from overpkg.core.adapters import CommandAdapter, _steps
 from overpkg.core.http import FetchJson
-from overpkg.core.models import Cap, Installed, Scope, Update
+from overpkg.core.models import Cap, Installed, Op, Scope, Step, StepResult, Update
 from overpkg.core.runner import CommandFailed
 
 _PYPI_URL = "https://pypi.org/pypi/{name}/json"
 _CONCURRENCY = 8
 
 _VCS_SPEC_RE = re.compile(r"(?:^|@\s*)(?:git|hg|svn|bzr)\+", re.IGNORECASE)
+
+NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?")
+VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+!_-]{0,63}")
+
+
+def _argv(step: Step) -> list[str]:
+    """Re-validate `step` and build the fixed pipx argv template."""
+    op = _steps.check_op("pipx", step.op)
+    name = _steps.check_name("pipx", NAME_RE, step.name)
+    version = _steps.check_version("pipx", step.version, VERSION_RE)
+    match op:
+        case "install":
+            if version is not None:
+                return ["pipx", "install", "--force", f"{name}=={version}"]
+            return ["pipx", "install", name]
+        case "upgrade":
+            return ["pipx", "upgrade", name]
+        case "remove":
+            return ["pipx", "uninstall", name]
+
 
 _PRE_RANK: dict[str, int] = {
     "a": 0,
@@ -268,7 +288,7 @@ def _extract_pypi_version(data: object, pkg_name: str) -> str:
 class PipxAdapter(CommandAdapter):
     id = "pipx"
     command = "pipx"
-    caps = Cap.LIST | Cap.OUTDATED
+    caps = Cap.LIST | Cap.OUTDATED | Cap.UPGRADE | Cap.INSTALL | Cap.REMOVE
 
     def __init__(
         self,
@@ -345,3 +365,26 @@ class PipxAdapter(CommandAdapter):
             return None
 
         return await gather_partial("pipx", targets, check_one)
+
+    def plan(
+        self, op: Op, name: str, version: str | None = None, *, scope: Scope | None = None
+    ) -> list[Step]:
+        """Validate inputs and plan one user-level pipx mutation step."""
+        checked_op = _steps.check_op(self.id, op)
+        checked_name = _steps.check_name(self.id, NAME_RE, name)
+        checked_version = _steps.check_version(self.id, version, VERSION_RE)
+        return [
+            Step(self.id, checked_op, checked_name, checked_version, Scope.USER, needs_root=False)
+        ]
+
+    async def execute(self, step: Step, runner: Runner) -> StepResult:
+        """Execute one validated user-level pipx step without root privileges."""
+        if step.manager != self.id:
+            raise ValueError(f"{self.id}: step belongs to {step.manager!r}")
+        if step.needs_root:
+            raise ValueError(f"{self.id}: user-level steps must not require root")
+        return await _steps.run_step(step, _argv(step), runner)
+
+    def inverse(self, step: Step, before: Installed | None) -> list[Step]:
+        """Return rollback steps for `step` given the pre-mutation package state."""
+        return _steps.default_inverse(step, before)

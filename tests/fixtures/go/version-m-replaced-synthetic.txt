@@ -1,0 +1,8 @@
+/home/user/go/bin/mytool: go1.26.4
+	path	example.com/mytool/cmd/mytool
+	mod	example.com/mytool	v1.2.3	h1:1111111111111111111111111111111111111111111=
+	=>	example.com/mytool-fork	v1.2.4	h1:2222222222222222222222222222222222222222222=
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	GOARCH=amd64
+	build	GOOS=linux

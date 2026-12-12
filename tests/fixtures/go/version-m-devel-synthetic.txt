@@ -1,0 +1,7 @@
+/home/user/go/bin/mytool: go1.26.4
+	path	example.com/mytool
+	mod	example.com/mytool	(devel)
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	GOARCH=amd64
+	build	GOOS=linux

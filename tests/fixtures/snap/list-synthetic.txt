@@ -1,0 +1,10 @@
+Name               Version          Rev    Tracking         Publisher     Notes
+bare               1.0              5      latest/stable    canonical✓    base
+core22             20241119         1722   latest/stable    canonical✓    base
+firefox            133.0.3-1        5437   latest/stable/…  mozilla✓      -
+gnome-42-2204      0+git.38ea591    202    latest/stable/…  canonical✓    -
+code               f1a4fb10         178    latest/stable    vscode✓       classic
+hello-local        2.10             x1     -                -             -
+lxd                5.21.2-34459c8   31333  5.21/stable      canonical✓    -
+snapd              2.66.1           23258  latest/stable    canonical✓    snapd
+pc-kernel          6.8.0-49.49      2051   24/stable        canonical✓    kernel

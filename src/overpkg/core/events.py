@@ -9,7 +9,18 @@ from typing import Literal
 
 @dataclass(frozen=True, slots=True)
 class Event:
-    kind: Literal["adapter-start", "adapter-done", "adapter-failed", "step-start", "step-done"]
+    kind: Literal[
+        "adapter-start",
+        "adapter-done",
+        "adapter-failed",
+        "step-start",
+        "step-output",  # detail: one line of the step's output
+        "step-done",  # detail: "ok" or "failed: <reason>"
+        "smoke-start",
+        "smoke-done",
+        "rollback-start",
+        "rollback-done",
+    ]
     manager: str
     detail: str = ""
 

@@ -1,0 +1,4 @@
+Name     Version    Rev    Size   Publisher   Notes
+firefox  134.0-1    5501   284MB  mozilla✓    -
+code     a2b3c4d5   179    112MB  vscode✓     classic
+other    3.1.4      99     42MB   canonical✓  -

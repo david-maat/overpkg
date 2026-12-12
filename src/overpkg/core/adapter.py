@@ -9,9 +9,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
-from overpkg.core.models import Cap, Installed, Op, SimResult, Step, StepResult, Update
+from overpkg.core.models import Cap, Installed, Op, Scope, SimResult, Step, StepResult, Update
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +28,17 @@ class Runner(Protocol):
     ) -> CommandResult: ...
 
 
+class RootExecutor(Protocol):
+    """Runs steps that need root, in one privileged session (one password prompt).
+
+    Implemented by `overpkg.helper.client.HelperClient` (pkexec or sudo). The helper on
+    the other side re-validates every step and runs it with a built-in adapter only.
+    Stops at the first failing step and returns results for the steps it ran.
+    """
+
+    async def execute(self, steps: Sequence[Step]) -> list[StepResult]: ...
+
+
 @runtime_checkable
 class Adapter(Protocol):
     @property
@@ -42,7 +53,12 @@ class Adapter(Protocol):
 
     async def outdated(self, pkgs: Sequence[Installed], runner: Runner) -> list[Update]: ...
 
-    def plan(self, op: Op, name: str, version: str | None = None) -> list[Step]: ...
+    def plan(
+        self, op: Op, name: str, version: str | None = None, *, scope: Scope | None = None
+    ) -> list[Step]:
+        """Steps for one operation. `scope` picks the installation for managers that have
+        more than one (flatpak --user/--system); others ignore it. None means the default."""
+        ...
 
     async def simulate(self, steps: Sequence[Step], runner: Runner) -> SimResult: ...
 
@@ -57,8 +73,8 @@ class AdapterBase:
     Subclasses set `id`, `caps` and override what they declare in `caps`.
     """
 
-    id: ClassVar[str]
-    caps: ClassVar[Cap] = Cap.NONE
+    id: str
+    caps: Cap = Cap.NONE
 
     async def available(self) -> bool:
         raise NotImplementedError
@@ -69,7 +85,9 @@ class AdapterBase:
     async def outdated(self, pkgs: Sequence[Installed], runner: Runner) -> list[Update]:
         raise Unsupported(self.id, "outdated")
 
-    def plan(self, op: Op, name: str, version: str | None = None) -> list[Step]:
+    def plan(
+        self, op: Op, name: str, version: str | None = None, *, scope: Scope | None = None
+    ) -> list[Step]:
         raise Unsupported(self.id, op)
 
     async def simulate(self, steps: Sequence[Step], runner: Runner) -> SimResult:

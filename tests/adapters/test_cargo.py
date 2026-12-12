@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from overpkg.core.adapter import PartialFailure
-from overpkg.core.adapters.cargo import CargoAdapter
+from overpkg.core.adapters.cargo import CargoAdapter, _argv
 from overpkg.core.http import HttpError
-from overpkg.core.models import Cap, Installed, Scope, Update
+from overpkg.core.models import Cap, Installed, Op, Scope, Step, StepResult, Update
 from tests.fakes import RecordingRunner, fixture, pkg
 
 
@@ -36,7 +36,8 @@ def _ndjson(*entries: dict[str, object]) -> str:
 def test_constructible_with_no_args_and_caps() -> None:
     adapter = CargoAdapter()
     assert adapter.id == "cargo"
-    assert adapter.caps == Cap.LIST | Cap.OUTDATED
+    assert adapter.caps == (Cap.LIST | Cap.OUTDATED | Cap.UPGRADE | Cap.INSTALL | Cap.REMOVE)
+    assert Cap.SIMULATE not in adapter.caps
 
 
 async def test_available_with_crates2_file_without_cargo_on_path(
@@ -345,3 +346,131 @@ async def test_outdated_raises_on_unparseable_installed_version() -> None:
     adapter = CargoAdapter(fetch_text=fake_fetch)
     with pytest.raises(PartialFailure, match="ripgrep"):
         await adapter.outdated([_cargo_pkg("ripgrep", "bad-ver")], RecordingRunner())
+
+
+@pytest.mark.parametrize(
+    ("op", "name", "version", "expected_argv"),
+    [
+        ("install", "ripgrep", None, ["cargo", "install", "--locked", "ripgrep"]),
+        (
+            "install",
+            "ripgrep",
+            "14.1.0",
+            ["cargo", "install", "--locked", "ripgrep", "--version", "14.1.0"],
+        ),
+        ("upgrade", "ripgrep", None, ["cargo", "install", "--locked", "ripgrep"]),
+        ("upgrade", "ripgrep", "14.1.1", ["cargo", "install", "--locked", "ripgrep"]),
+        ("remove", "ripgrep", None, ["cargo", "uninstall", "ripgrep"]),
+        ("remove", "ripgrep", "14.1.0", ["cargo", "uninstall", "ripgrep"]),
+    ],
+)
+def test_plan_step_fields_and_argv(
+    op: Op, name: str, version: str | None, expected_argv: list[str]
+) -> None:
+    adapter = CargoAdapter()
+    steps = adapter.plan(op, name, version)
+    assert steps == [Step("cargo", op, name, version, Scope.USER, needs_root=False)]
+    assert steps[0].scope is Scope.USER
+    assert steps[0].needs_root is False
+    assert _argv(steps[0]) == expected_argv
+
+
+@pytest.mark.parametrize("name", ["ripgrep", "cargo-edit", "wasm_tools", "a", "a" * 64])
+def test_plan_accepts_typical_crate_names(name: str) -> None:
+    adapter = CargoAdapter()
+    step = adapter.plan("install", name)[0]
+    assert step.name == name
+    assert _argv(step) == ["cargo", "install", "--locked", name]
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    ["-v", "--index-url=x", "a b", "x;y", "", "../x", "a/b", "a" * 65],
+)
+def test_plan_and_argv_reject_invalid_names(bad_name: str) -> None:
+    adapter = CargoAdapter()
+    with pytest.raises(ValueError, match="cargo:"):
+        adapter.plan("install", bad_name)
+    bad_step = Step("cargo", "install", bad_name, None, Scope.USER, needs_root=False)
+    with pytest.raises(ValueError, match="cargo:"):
+        _argv(bad_step)
+
+
+@pytest.mark.parametrize("bad_version", ["1.0 x", "-1", ">=1", "", "1" * 65])
+def test_plan_and_argv_reject_invalid_versions(bad_version: str) -> None:
+    adapter = CargoAdapter()
+    with pytest.raises(ValueError, match="cargo:"):
+        adapter.plan("install", "ripgrep", bad_version)
+    bad_step = Step("cargo", "install", "ripgrep", bad_version, Scope.USER, needs_root=False)
+    with pytest.raises(ValueError, match="cargo:"):
+        _argv(bad_step)
+
+
+async def test_execute_maps_exit_codes_and_never_uses_root() -> None:
+    adapter = CargoAdapter()
+
+    ok_step = adapter.plan("install", "ripgrep", "14.1.0")[0]
+    ok_argv = _argv(ok_step)
+    ok_runner = RecordingRunner()
+    ok_runner.add(ok_argv, stdout="Installed package ripgrep v14.1.0", returncode=0)
+
+    ok_result = await adapter.execute(ok_step, ok_runner)
+    assert ok_runner.calls == [(tuple(ok_argv), False)]
+    assert ok_result == StepResult(
+        step=ok_step,
+        ok=True,
+        returncode=0,
+        stdout="Installed package ripgrep v14.1.0",
+        stderr="",
+    )
+
+    fail_step = adapter.plan("remove", "ripgrep")[0]
+    fail_argv = _argv(fail_step)
+    fail_runner = RecordingRunner()
+    fail_runner.add(fail_argv, returncode=101, stderr="error: package `ripgrep` is not installed")
+
+    fail_result = await adapter.execute(fail_step, fail_runner)
+    assert fail_runner.calls == [(tuple(fail_argv), False)]
+    assert fail_result == StepResult(
+        step=fail_step,
+        ok=False,
+        returncode=101,
+        stdout="",
+        stderr="error: package `ripgrep` is not installed",
+    )
+
+
+async def test_execute_rejects_needs_root_and_wrong_manager() -> None:
+    adapter = CargoAdapter()
+    runner = RecordingRunner()
+
+    root_step = Step("cargo", "install", "ripgrep", None, Scope.USER, needs_root=True)
+    with pytest.raises(ValueError, match="root"):
+        await adapter.execute(root_step, runner)
+
+    other_step = Step("pipx", "install", "ripgrep", None, Scope.USER, needs_root=False)
+    with pytest.raises(ValueError, match="pipx"):
+        await adapter.execute(other_step, runner)
+
+    assert runner.calls == []
+
+
+def test_inverse_for_install_remove_and_upgrade() -> None:
+    adapter = CargoAdapter()
+    before = _cargo_pkg("ripgrep", "1.2.3")
+
+    install_step = adapter.plan("install", "ripgrep", "14.1.0")[0]
+    assert adapter.inverse(install_step, None) == [
+        Step("cargo", "remove", "ripgrep", None, Scope.USER, needs_root=False)
+    ]
+
+    remove_step = adapter.plan("remove", "ripgrep")[0]
+    assert adapter.inverse(remove_step, before) == [
+        Step("cargo", "install", "ripgrep", "1.2.3", Scope.USER, needs_root=False)
+    ]
+
+    upgrade_step = adapter.plan("upgrade", "ripgrep")[0]
+    assert adapter.inverse(upgrade_step, before) == [
+        Step("cargo", "install", "ripgrep", "1.2.3", Scope.USER, needs_root=False)
+    ]
+    assert adapter.inverse(upgrade_step, None) == []

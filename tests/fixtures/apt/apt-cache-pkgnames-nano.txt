@@ -1,0 +1,11 @@
+nanomsg-utils
+nanopolish
+nanoc
+nano-tiny
+nano
+nanofilt
+nanobind-dev
+nanolyse
+nanopb
+nanosv
+nanovna-saver

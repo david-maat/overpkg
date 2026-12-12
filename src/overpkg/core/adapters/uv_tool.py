@@ -12,9 +12,12 @@ from pathlib import Path
 from typing import ClassVar
 
 from overpkg.core.adapter import Runner
-from overpkg.core.adapters import CommandAdapter
-from overpkg.core.models import Cap, Installed, Scope, Update
+from overpkg.core.adapters import CommandAdapter, _steps
+from overpkg.core.models import Cap, Installed, Op, Scope, Step, StepResult, Update
 from overpkg.core.runner import CommandFailed
+
+NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?")
+VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+!_-]{0,63}")
 
 _LIST_ARGV: tuple[str, ...] = ("uv", "tool", "list", "--show-paths")
 _OUTDATED_ARGV: tuple[str, ...] = ("uv", "tool", "list", "--outdated")
@@ -164,12 +167,29 @@ def _parse_outdated_output(stdout: str) -> dict[str, str]:
     return latest_by_name
 
 
+def _argv(step: Step) -> list[str]:
+    """Validate `step` and build the fixed `uv tool` argv template."""
+    if step.manager != UvToolAdapter.id:
+        raise ValueError(f"{UvToolAdapter.id}: cannot build argv for {step.manager!r}")
+    op = _steps.check_op(UvToolAdapter.id, step.op)
+    name = _steps.check_name(UvToolAdapter.id, NAME_RE, step.name)
+    version = _steps.check_version(UvToolAdapter.id, step.version, VERSION_RE)
+    match op:
+        case "install":
+            spec = f"{name}=={version}" if version is not None else name
+            return ["uv", "tool", "install", spec]
+        case "upgrade":
+            return ["uv", "tool", "upgrade", name]
+        case "remove":
+            return ["uv", "tool", "uninstall", name]
+
+
 class UvToolAdapter(CommandAdapter):
     """Adapter for tools installed via `uv tool`."""
 
-    id: ClassVar[str] = "uv-tool"
+    id: str = "uv-tool"
     command: ClassVar[str] = "uv"
-    caps: ClassVar[Cap] = Cap.LIST | Cap.OUTDATED
+    caps: Cap = Cap.LIST | Cap.OUTDATED | Cap.UPGRADE | Cap.INSTALL | Cap.REMOVE
 
     async def list_installed(self, runner: Runner) -> list[Installed]:
         result = await runner.run(_LIST_ARGV)
@@ -193,3 +213,33 @@ class UvToolAdapter(CommandAdapter):
             if latest is not None and latest != pkg.version:
                 updates.append(Update(package=pkg, latest=latest))
         return updates
+
+    def plan(
+        self, op: Op, name: str, version: str | None = None, *, scope: Scope | None = None
+    ) -> list[Step]:
+        """Validate inputs and plan a single user-level `uv tool` mutation."""
+        checked_op = _steps.check_op(self.id, op)
+        checked_name = _steps.check_name(self.id, NAME_RE, name)
+        checked_version = _steps.check_version(self.id, version, VERSION_RE)
+        return [
+            Step(
+                manager=self.id,
+                op=checked_op,
+                name=checked_name,
+                version=checked_version,
+                scope=Scope.USER,
+                needs_root=False,
+            )
+        ]
+
+    async def execute(self, step: Step, runner: Runner) -> StepResult:
+        """Execute a single user-level `uv tool` mutation step."""
+        if step.manager != self.id:
+            raise ValueError(f"{self.id}: cannot execute step for {step.manager!r}")
+        if step.needs_root:
+            raise ValueError(f"{self.id}: steps never require root")
+        return await _steps.run_step(step, _argv(step), runner)
+
+    def inverse(self, step: Step, before: Installed | None) -> list[Step]:
+        """Build rollback steps for a completed `uv tool` step."""
+        return _steps.default_inverse(step, before)
