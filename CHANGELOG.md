@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Added
 
 - `overpkg upgrade`: plan, simulate (apt), confirm and run upgrades across managers, with
@@ -37,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known limitations
 
 - Root steps need overpkg installed system-wide and root-owned; a .deb with a polkit policy
-  is planned for v0.4.
+  is planned.
 - With pkexec (the GUI), cancelling a running root step is noticed by the helper only when
   it next writes output, because pkexec does not forward signals.
 - Undo cannot tell a migration's install apart from an identical install made by another
@@ -53,5 +55,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Built-in package manager adapters for `apt`, `cargo`, `pipx`, `uv tool`, `npm -g`, and unowned executables in `~/.local/bin`, registered via the `overpkg.adapters` entry-point group.
 - `adapters`, `list`, `dupes`, and `outdated` CLI commands, each supporting `--json` machine-readable output.
 
-[Unreleased]: https://github.com/david-maat/overpkg/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/david-maat/overpkg/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/david-maat/overpkg/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/david-maat/overpkg/releases/tag/v0.1.0

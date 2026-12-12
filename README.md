@@ -4,7 +4,7 @@ One view over every package manager on a Linux machine: list packages and binari
 across apt, npm, pip, cargo, flatpak and more, check them for updates, see which
 duplicate wins on `$PATH`, and migrate a tool from one manager to another with rollback.
 
-Status: v0.3 in development: upgrades, migration with rollback, TUI and GUI.
+Status: v0.2: upgrades, migration with rollback, TUI and GUI.
 
 ## Usage
 
@@ -15,7 +15,7 @@ overpkg dupes               # commands on PATH more than once, and which copy wi
 overpkg outdated [-m npm]   # newer versions available (queries the network)
 ```
 
-Changing things (v0.2, v0.3):
+Changing things:
 
 ```sh
 overpkg upgrade [NAME...] [-m apt] [--all] [--dry-run] [--yes]   # plan, simulate, confirm, run
@@ -55,7 +55,7 @@ group or others, all the way up to `/`. If not, it refuses and explains why.
 
 For upgrades and migrations that need root, install overpkg system-wide and root-owned
 (`sudo pip install --prefix /usr/local overpkg`, or a distribution package; a `.deb` with a
-polkit policy is planned for v0.4). Inside a development checkout,
+polkit policy is planned). Inside a development checkout,
 `OVERPKG_ALLOW_UNTRUSTED_HELPER=1` skips the refusal and prints a warning each time; use it
 only on a machine where you accept that risk.
 
@@ -95,9 +95,9 @@ src/overpkg/
 ## Roadmap
 
 - **v0.1** read-only core and CLI: `list`, `dupes`, `outdated`, `--json`; apt, cargo, pipx, uv tool, npm -g, `~/.local/bin`.
-- **v0.2** upgrades with plans and the root helper; Textual TUI; flatpak, snap, go, mise.
-- **v0.3** migration with journal and rollback (curated tools only); PySide6 GUI.
-- **v0.4+** .deb with polkit policy, Repology, GitHub-release updates, systemd timer, JSON-RPC `serve`, macOS.
+- **v0.2** upgrades with plans and the root helper; flatpak, snap, go, mise; migration with
+  journal and rollback (curated tools only); Textual TUI and PySide6 GUI.
+- **Next** .deb with polkit policy, Repology, GitHub-release updates, systemd timer, JSON-RPC `serve`, macOS.
 
 ## Development
 

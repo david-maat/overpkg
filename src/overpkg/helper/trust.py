@@ -294,7 +294,7 @@ def verify_helper_trust(
         f"change the code root would run:\n{shown}{more}\n"
         "Install overpkg system-wide and root-owned (for example "
         "`sudo pip install --prefix /usr/local overpkg` or a distribution package; a .deb "
-        f"with a polkit policy is planned for v0.4). For development only, set {ALLOW_ENV}=1."
+        f"with a polkit policy is planned). For development only, set {ALLOW_ENV}=1."
     )
 
 
