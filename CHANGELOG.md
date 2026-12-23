@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A Debian package (`overpkg_X.Y.Z_all.deb`, Debian 13+ / Ubuntu 25.04+) attached to each
+  release. It installs into the system Python, root-owned, so the root helper's trust check
+  passes, and adds a desktop entry for the GUI. Build it locally with `just deb`.
+- `overpkg tui` / `overpkg gui` suggest the apt packages to install when overpkg came from
+  the `.deb` and the frontend's dependencies are missing.
+
 ## [0.3.0] - 2026-12-12
 
 ### Changed

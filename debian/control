@@ -1,0 +1,37 @@
+Source: overpkg
+Section: admin
+Priority: optional
+Maintainer: David Maat <r1036789@student.thomasmore.be>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-python,
+ pybuild-plugin-pyproject,
+ python3-all (>= 3.13),
+ python3-hatchling (>= 1.26),
+Standards-Version: 4.7.2
+Homepage: https://github.com/david-maat/overpkg
+Vcs-Browser: https://github.com/david-maat/overpkg
+Vcs-Git: https://github.com/david-maat/overpkg.git
+Rules-Requires-Root: no
+
+Package: overpkg
+Architecture: all
+Depends:
+ python3 (>= 3.13),
+ python3-typer (>= 0.12),
+ ${python3:Depends},
+ ${misc:Depends},
+Recommends:
+ python3-textual (>= 0.80),
+ python3-pyside6.qtcore (>= 6.7),
+ python3-pyside6.qtgui (>= 6.7),
+ python3-pyside6.qtsvg (>= 6.7),
+ python3-pyside6.qtwidgets (>= 6.7),
+ sudo | pkexec,
+Description: one view over every package manager on the machine
+ overpkg inventories, update-checks, de-duplicates and migrates packages
+ across apt, npm, pip, cargo, flatpak, snap, go, mise and more.
+ .
+ It ships a command-line interface, a terminal UI (overpkg tui, needs
+ python3-textual) and a desktop GUI (overpkg gui, needs the PySide6
+ modules).

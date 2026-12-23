@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=overpkg
+GenericName=Package Overview
+Comment=Inventory, update and migrate packages across every package manager
+Exec=overpkg gui
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;Settings;
+Keywords=apt;flatpak;snap;npm;pip;cargo;updates;packages;

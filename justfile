@@ -37,6 +37,10 @@ run *args:
 build:
     uv build
 
+# Build the .deb into dist/ in a debian:trixie container (podman or docker)
+deb:
+    scripts/build-deb.sh --container
+
 # Remove build artifacts and caches (preserves .venv)
 clean:
     rm -rf dist build .pytest_cache .ruff_cache
