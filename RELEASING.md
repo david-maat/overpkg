@@ -2,12 +2,19 @@
 
 Releases are built and published to GitHub automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) when a `v*` tag is pushed.
 
-Releases are published to GitHub Releases only (no PyPI for now). No setup is needed:
-the workflow uses the built-in `GITHUB_TOKEN`. Users install a release with
+Releases are published to GitHub Releases only (no PyPI or apt repository for now). No
+setup is needed: the workflow uses the built-in `GITHUB_TOKEN`. Each release carries the
+sdist, the wheel and a Debian package. Users install a release with
 
 ```sh
+sudo apt install ./overpkg_X.Y.Z_all.deb   # Debian 13+ / Ubuntu 25.04+
 uv tool install https://github.com/david-maat/overpkg/releases/download/vX.Y.Z/overpkg-X.Y.Z-py3-none-any.whl
 ```
+
+The `.deb` is built from `debian/` by `scripts/build-deb.sh` in a `debian:trixie` container;
+its version comes from `__version__` (`debian/changelog` is generated, not committed), with
+PEP 440 pre-releases mapped to Debian tildes (`1.0rc1` → `1.0~rc1`). Run `just deb` to build
+it locally into `dist/` (needs podman or docker).
 
 ## Cutting a release
 
@@ -31,7 +38,7 @@ uv tool install https://github.com/david-maat/overpkg/releases/download/vX.Y.Z/o
    git push origin main vX.Y.Z
    ```
 
-The workflow runs the full check suite, verifies the tag matches `__version__`, builds and smoke-tests the wheel, and creates the GitHub Release with `dist/*` attached. Pre-release versions (`1.0a1`, `1.0rc1`, `1.0.dev0`) are automatically marked as prereleases on GitHub.
+The workflow runs the full check suite, verifies the tag matches `__version__`, builds and smoke-tests the wheel, builds the `.deb` and smoke-tests it in a clean Debian container (including the root helper's trust check), and creates the GitHub Release with `dist/*` and the `.deb` attached. Pre-release versions (`1.0a1`, `1.0rc1`, `1.0.dev0`) are automatically marked as prereleases on GitHub.
 
 ## Dry-run build
 

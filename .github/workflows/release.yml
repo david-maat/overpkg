@@ -75,9 +75,48 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  deb:
+    name: Build .deb
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    needs: build
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build .deb
+        run: scripts/build-deb.sh --install-build-deps
+
+      - name: Verify .deb version matches the tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          deb_version="$(dpkg-deb -f dist/overpkg_*_all.deb Version)"
+          # PEP 440 pre-releases map to Debian tildes (1.0rc1 -> 1.0~rc1).
+          expected="$(sed -E 's/\.?(a|b|rc|dev)([0-9]*)$/~\1\2/' <<<"${GITHUB_REF_NAME#v}")"
+          if [ "$deb_version" != "$expected" ]; then
+            echo "::error::.deb version $deb_version does not match tag $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
+      - name: Smoke-test installed .deb
+        run: |
+          apt-get install -y -qq --no-install-recommends ./dist/overpkg_*_all.deb
+          overpkg --version
+          overpkg adapters --json
+          useradd -m smoke
+          su smoke -c 'python3 -c "import sys; from overpkg.helper.trust import verify_helper_trust; verify_helper_trust(sys.executable)"'
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: deb
+          path: dist/*.deb
+          if-no-files-found: error
+
   github-release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, deb]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -89,6 +128,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: dist
+          path: dist
+
+      - name: Download .deb artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: deb
           path: dist
 
       - name: Create GitHub Release
