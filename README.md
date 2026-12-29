@@ -5,6 +5,22 @@ List, update and migrate packages across every package manager on a Linux machin
 Supported: apt, snap, flatpak (user and system), cargo, pipx, uv tool, npm -g, go install,
 mise, and unowned executables in `~/.local/bin` (read-only).
 
+## Install
+
+Debian 13+ / Ubuntu 25.04+: grab the `.deb` from the
+[latest release](https://github.com/david-maat/overpkg/releases/latest). It uses the
+system Python, and the TUI and GUI dependencies come in as recommends.
+
+```sh
+sudo apt install ./overpkg_X.Y.Z_all.deb
+```
+
+Elsewhere (Python 3.13+), use the wheel from the same release:
+
+```sh
+uv tool install 'overpkg[tui,gui] @ https://github.com/david-maat/overpkg/releases/download/vX.Y.Z/overpkg-X.Y.Z-py3-none-any.whl'
+```
+
 ## Usage
 
 ```sh
@@ -18,8 +34,8 @@ overpkg migrate ripgrep --to cargo [--dry-run] [--yes]
 overpkg journal                   # past migrations
 overpkg undo [ID]                 # roll back a migration
 
-overpkg tui                       # pip install 'overpkg[tui]'
-overpkg gui                       # pip install 'overpkg[gui]'
+overpkg tui                       # needs python3-textual or overpkg[tui]
+overpkg gui                       # needs PySide6 or overpkg[gui]
 ```
 
 - Every command takes `--json`; mutating commands then also need `--yes` or `--dry-run`.
@@ -34,7 +50,8 @@ or `pkexec` (GUI). It only accepts typed steps for those managers and re-validat
 
 The helper runs with the same interpreter and `overpkg` code you started, so overpkg
 refuses to use it unless the interpreter, its import path, `.pth` files and the package are
-all root-owned and not group/world-writable. Install system-wide for root operations:
+all root-owned and not group/world-writable. The `.deb` satisfies this; otherwise install
+system-wide:
 
 ```sh
 sudo pip install --prefix /usr/local overpkg

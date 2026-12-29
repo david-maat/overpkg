@@ -1,0 +1,10 @@
+#!/usr/bin/make -f
+
+export PYBUILD_NAME=overpkg
+
+%:
+	dh $@ --with python3 --buildsystem=pybuild
+
+# The full test suite (pytest-asyncio, pytest-qt, ...) runs before packaging, in CI and
+# via `just check`; scripts/build-deb.sh smoke-tests the installed package instead.
+override_dh_auto_test:
