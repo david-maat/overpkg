@@ -123,6 +123,10 @@ jobs:
     name: Build .deb
     runs-on: ubuntu-latest
     container: debian:trixie
+    # Container jobs default to sh, which is dash on Debian.
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -138,6 +142,12 @@ jobs:
           overpkg adapters --json
           useradd -m smoke
           su smoke -c 'python3 -c "import sys; from overpkg.helper.trust import verify_helper_trust; verify_helper_trust(sys.executable)"'
+
+      - name: Smoke-test frontends with Debian's Textual and PySide6
+        run: |
+          apt-get install -y -qq --no-install-recommends \
+            python3-textual python3-pyside6.qtwidgets python3-pyside6.qtsvg
+          python3 -c "import overpkg.tui.app, overpkg.gui.window"
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v7

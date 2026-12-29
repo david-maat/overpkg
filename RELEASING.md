@@ -13,8 +13,8 @@ uv tool install https://github.com/david-maat/overpkg/releases/download/vX.Y.Z/o
 
 The `.deb` is built from `debian/` by `scripts/build-deb.sh` in a `debian:trixie` container;
 its version comes from `__version__` (`debian/changelog` is generated, not committed), with
-PEP 440 pre-releases mapped to Debian tildes (`1.0rc1` → `1.0~rc1`). Run `just deb` to build
-it locally into `dist/` (needs podman or docker).
+PEP 440 pre-releases mapped to Debian tildes (`1.0rc1` → `1.0~rc1`,
+`1.0.dev0` → `1.0~~dev0`). Run `just deb` to build it locally into `dist/` (needs podman or docker).
 
 ## Cutting a release
 

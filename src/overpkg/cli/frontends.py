@@ -24,7 +24,7 @@ def register(app: typer.Typer) -> None:
 
 def tui() -> None:
     """Open the interactive terminal UI (needs the `tui` extra)."""
-    _require("textual", "tui")
+    _require("tui", "textual")
     from overpkg.tui import run
 
     run()
@@ -32,15 +32,20 @@ def tui() -> None:
 
 def gui() -> None:
     """Open the desktop GUI (needs the `gui` extra)."""
-    _require("PySide6", "gui")
+    # Debian packages each Qt module separately, so PySide6 alone proves little.
+    _require("gui", "PySide6", "PySide6.QtWidgets", "PySide6.QtSvg")
     from overpkg.gui import run
 
     raise typer.Exit(run())
 
 
-def _require(module: str, extra: str) -> None:
-    """Exit with an install hint when an optional frontend dependency is missing."""
-    if find_spec(module) is None:
+def _require(extra: str, *modules: str) -> None:
+    """Exit with an install hint when an optional frontend dependency is missing.
+
+    List a parent package before its submodules: `find_spec` raises for a submodule whose
+    parent is absent.
+    """
+    if any(find_spec(module) is None for module in modules):
         if _installed_by_apt():
             hint = f"sudo apt install {_APT_PACKAGES[extra]}"
         else:

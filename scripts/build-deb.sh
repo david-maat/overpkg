@@ -6,7 +6,14 @@
 #   scripts/build-deb.sh --container           build in a throwaway debian:trixie container
 #                                              (podman or docker)
 #   scripts/build-deb.sh --install-build-deps  as root: install Build-Depends, then build
+#   scripts/build-deb.sh --print-version X     print the Debian version for PEP 440 version X
 set -euo pipefail
+
+# PEP 440 orders 1.0.dev0 < 1.0a1 < 1.0rc1 < 1.0. In Debian a tilde sorts before the end of
+# the version and a double tilde before a single one: 1.0~~dev0 < 1.0~a1 < 1.0~rc1 < 1.0.
+debian_version() {
+    sed -E 's/\.?dev([0-9]*)$/~~dev\1/; s/\.?(a|b|rc)([0-9]*)(~~dev[0-9]*)?$/~\1\2\3/' <<<"$1"
+}
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -26,14 +33,18 @@ case "${1:-}" in
         mk-build-deps -i -r -t "apt-get -y -qq --no-install-recommends" debian/control >/dev/null
         rm -f overpkg-build-deps_*
         ;;
+    --print-version)
+        [[ -n "${2:-}" ]] || { echo "usage: $0 --print-version VERSION" >&2; exit 2; }
+        debian_version "$2"
+        exit
+        ;;
     "") ;;
-    *) echo "usage: $0 [--container | --install-build-deps]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--container | --install-build-deps | --print-version VERSION]" >&2; exit 2 ;;
 esac
 
 version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/overpkg/__init__.py)"
 [[ -n "$version" ]] || { echo "error: could not read __version__" >&2; exit 1; }
-# PEP 440 pre-releases (1.0a1, 1.0rc1, 1.0.dev0) sort before 1.0 in Debian with a tilde.
-deb_version="$(sed -E 's/\.?(a|b|rc|dev)([0-9]*)$/~\1\2/' <<<"$version")"
+deb_version="$(debian_version "$version")"
 
 cat > debian/changelog <<CHANGELOG
 overpkg (${deb_version}) unstable; urgency=medium
