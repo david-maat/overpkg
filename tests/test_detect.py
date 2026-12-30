@@ -134,6 +134,7 @@ async def test_language_managers_with_github_sources() -> None:
     ]
     report = await detect.detect(packages, RecordingRunner(), dirs=())
     assert [c.repo for c in report.candidates] == ["o/a", "o/b", "o/d", "o/e"]
+    assert [c.managed for c in report.candidates] == [False, False, True, True]
     assert report.candidates[0] == ReleaseCandidate(
         "o/a", "a", "1.0.0", "installed from GitHub by pipx", "pipx", "a"
     )
@@ -202,6 +203,8 @@ async def test_only_debs_unknown_to_apt_repositories() -> None:
     packages = [*(deb(n) for n in names), deb("elsewhere"), deb("auto", explicit=False)]
     report = await detect.detect(packages, runner, dirs=())
     assert [c.package for c in report.candidates] == ["local-deb", "newer-deb"]
+    # apt knows newer-deb from a repository, like gh when its own repository is disabled.
+    assert [c.managed for c in report.candidates] == [False, True]
     assert not any(root for _, root in runner.calls)
 
 
@@ -221,7 +224,12 @@ async def test_loose_files(tmp_path: Path) -> None:
     lazygit = elf({".go.buildinfo": go_info("mod\tgithub.com/jesseduffield/lazygit\tv0.68.0\t")})
     app = elf({".upd_info": b"gh-releases-zsync|o|MyApp|latest|x.zsync"})
     binary(tmp_path / "bin" / "lazygit", lazygit)
-    binary(tmp_path / "bin" / "rg")
+    binary(tmp_path / "bin" / "rg", elf({}))
+    binary(tmp_path / "bin" / "yt-dlp", b"#!/usr/bin/env python3\nPK\x03\x04")
+    # Installed by pip, and a link to a program of the system.
+    binary(tmp_path / "bin" / "http", b"#!/usr/bin/python3\nimport sys\n")
+    binary(tmp_path / "bin" / "ruff", b"#!/usr/bin/python3\nimport sys\n")
+    (tmp_path / "bin" / "jq").symlink_to("/usr/bin/env")
     binary(tmp_path / "bin" / "unknown")
     (tmp_path / "bin" / "fd").write_text("not executable")
     claimed = binary(tmp_path / "bin" / "bat")
@@ -236,12 +244,17 @@ async def test_loose_files(tmp_path: Path) -> None:
         ("jesseduffield/lazygit", "lazygit", "0.68.0"),
         ("o/MyApp", "MyApp", "2.1"),
         ("BurntSushi/ripgrep", "rg", ""),
+        ("yt-dlp/yt-dlp", "yt-dlp", ""),
     ]
     assert all(c.manager is None and c.path is not None for c in report.candidates)
 
 
 async def test_one_candidate_per_repository_packages_first(tmp_path: Path) -> None:
-    binary(tmp_path / "rg")
+    binary(tmp_path / "rg", elf({}))
     packages = [user_pkg("pipx", "ripgrep", "git+https://github.com/burntsushi/ripgrep")]
     report = await detect.detect(packages, RecordingRunner(), dirs=[tmp_path])
     assert [c.manager for c in report.candidates] == ["pipx"]
+    # A copy next to one that mise updates is the one to follow.
+    packages = [user_pkg("mise", "ubi:BurntSushi/ripgrep")]
+    report = await detect.detect(packages, RecordingRunner(), dirs=[tmp_path])
+    assert [(c.manager, c.managed) for c in report.candidates] == [(None, False)]

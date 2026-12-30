@@ -78,9 +78,10 @@ def sync(
 ) -> None:
     """Bring the list in line with what is installed.
 
-    Adds what was found, points entries at their installed copy and drops entries that
-    detection added once their software is gone. `failures` are those of the inventory: a
-    package of a manager that could not be read is not gone.
+    Adds what was found and no package manager keeps up to date, points entries at their
+    installed copy, and drops entries that detection added once their software is gone or
+    managed. `failures` are those of the inventory: a package of a manager that could not be
+    read is not gone.
     """
     found = {c.repo.lower(): c for c in report.candidates}
     unread = {f.manager for f in failures}
@@ -89,13 +90,17 @@ def sync(
     with closing(store.connect(store_path)) as conn:
         for entry in store.watch_list(conn):
             candidate = found.pop(entry.repo.lower(), None)
-            if candidate is not None:
+            if candidate is not None and not (candidate.managed and entry.auto):
                 linked = _link(entry, candidate)
                 if linked != entry:
                     store.watch_put(conn, linked)
-            elif entry.auto and not entry.ignored and entry.manager not in unread:
+            elif candidate is not None or (
+                entry.auto and not entry.ignored and entry.manager not in unread
+            ):
                 store.watch_remove(conn, entry.repo)
         for candidate in found.values():
+            if candidate.managed:
+                continue
             entry = WatchedRepo(candidate.repo, candidate.name, auto=True)
             store.watch_put(conn, _link(entry, candidate))
 
@@ -260,7 +265,8 @@ async def watch(
     if version is not None:
         entry = replace(entry, version=_checked_version(version))
     if candidate is not None:
-        entry = _link(entry, candidate)
+        # Asked for by hand, so it stays although a package manager updates it too.
+        entry = replace(_link(entry, candidate), auto=entry.auto and not candidate.managed)
     if entry.seen is None:
         entry = replace(entry, seen=_newest_tag(entry, releases))
     _put(entry, store_path)

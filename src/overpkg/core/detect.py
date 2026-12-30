@@ -1,7 +1,8 @@
 """Find installed software that came from GitHub releases.
 
-Only things no package manager keeps up to date are worth suggesting, plus tools mise
-downloads from GitHub releases itself. Nothing is executed: evidence comes from package
+Only things no package manager keeps up to date belong on the release list by themselves.
+What a manager does offer updates for, although it came from GitHub, is marked `managed`: it
+is used when the user adds the repository by hand. Nothing is executed: evidence comes from package
 metadata, from the files (see `binaryinfo`) and from the curated identity map.
 """
 
@@ -29,6 +30,18 @@ _MISE_RE = re.compile(r"(?:github|ubi|aqua):(?P<repo>[^/\s\[]+/[^/\s\[]+)(?:\[.*
 _DPKG_HOMEPAGE_ARGV = ("dpkg-query", "-W", "-f", "${Package}\t${Architecture}\t${Homepage}\n")
 _POLICY_CHUNK = 200
 _POLICY_SOURCE_RE = re.compile(r"^\s{7,}-?\d+ (?P<origin>\S.*)$")
+# A link to one of these is a program that some package manager installed.
+_MANAGED_ROOTS = (
+    "/usr/bin/",
+    "/usr/lib/",
+    "/usr/share/",
+    "/bin/",
+    "/snap/",
+    "/nix/store/",
+    "/gnu/store/",
+    "/home/linuxbrew/",
+    "/var/lib/",
+)
 _DPKG_STATUS = "/dpkg/status"  # apt's name for "only installed here", under its state directory
 
 
@@ -47,7 +60,8 @@ def default_dirs() -> tuple[Path, ...]:
 async def detect(
     packages: Sequence[Installed], runner: Runner, dirs: Sequence[Path] | None = None
 ) -> DetectionReport:
-    """Every candidate, one per repository, by name. Packages win over loose files."""
+    """Every candidate, one per repository, by name. Packages win over loose files, and
+    anything wins over what a package manager keeps up to date."""
     failures: list[AdapterFailure] = []
     found = await asyncio.to_thread(_from_sources, packages)
     try:
@@ -58,7 +72,7 @@ async def detect(
         _from_files, packages, default_dirs() if dirs is None else dirs
     )
     unique: dict[str, ReleaseCandidate] = {}
-    for candidate in found:
+    for candidate in sorted(found, key=lambda c: c.managed):
         unique.setdefault(candidate.repo.lower(), candidate)
     ordered = sorted(unique.values(), key=lambda c: (c.name.lower(), c.repo.lower()))
     return DetectionReport(tuple(ordered), tuple(failures))
@@ -87,7 +101,7 @@ def _from_sources(packages: Sequence[Installed]) -> list[ReleaseCandidate]:
         if repo is not None:
             candidate = _candidate(pkg, repo, f"installed from GitHub by {pkg.manager}")
             if pkg.manager == "mise":  # packages are called "github:owner/name"
-                candidate = replace(candidate, name=repo.rpartition("/")[2])
+                candidate = replace(candidate, name=repo.rpartition("/")[2], managed=True)
             out.append(candidate)
     return out
 
@@ -109,7 +123,11 @@ def _uv_source(pkg: Installed) -> str | None:
 
 
 async def _from_apt(packages: Sequence[Installed], runner: Runner) -> list[ReleaseCandidate]:
-    """Packages from a downloaded .deb: a GitHub homepage and no repository offering them."""
+    """Packages with a GitHub homepage whose installed version no repository offers.
+
+    When a repository has another version of the package, apt is in charge of it: that is what
+    a package looks like whose own repository is disabled or whose key expired.
+    """
     debs = {(p.name, p.arch or ""): p for p in packages if p.manager == "apt" and p.explicit}
     if not debs:
         return []
@@ -123,12 +141,15 @@ async def _from_apt(packages: Sequence[Installed], runner: Runner) -> list[Relea
         if pkg is not None and repo is not None:
             repos[name] = (pkg, repo)
     names = sorted(repos)
-    local: set[str] = set()
+    local: dict[str, bool] = {}
     for i in range(0, len(names), _POLICY_CHUNK):
         argv = ("apt-cache", "policy", "--", *names[i : i + _POLICY_CHUNK])
         local |= _local_only(await _output(runner, argv))
     return [
-        _candidate(pkg, repo, "installed from a .deb outside any apt repository")
+        replace(
+            _candidate(pkg, repo, "installed from a .deb outside any apt repository"),
+            managed=local[name],
+        )
         for name, (pkg, repo) in repos.items()
         if name in local
     ]
@@ -141,26 +162,27 @@ async def _output(runner: Runner, argv: Sequence[str]) -> str:
     return result.stdout
 
 
-def _local_only(policy: str) -> set[str]:
-    """Packages whose installed version is the candidate and known only to dpkg.
+def _local_only(policy: str) -> dict[str, bool]:
+    """Packages whose installed version is the candidate and known only to dpkg, and whether
+    a repository offers another version of them.
 
     A version that merely left its repository has a newer candidate, so it is not local.
     """
-    local: set[str] = set()
+    local: dict[str, bool] = {}
     name = installed = candidate = ""
     origins: list[str] = []
-    in_installed = False
+    in_installed = offered = False
 
     def flush() -> None:
         only_dpkg = len(origins) == 1 and origins[0].endswith(_DPKG_STATUS)
         if name and installed and installed == candidate and only_dpkg:
-            local.add(name)
+            local[name] = offered
 
     for line in policy.splitlines():
         if line and not line[0].isspace():
             flush()
             name, installed, candidate = line.strip().removesuffix(":"), "", ""
-            origins, in_installed = [], False
+            origins, in_installed, offered = [], False, False
             continue
         stripped = line.strip()
         if stripped.startswith("Installed:"):
@@ -170,6 +192,8 @@ def _local_only(policy: str) -> set[str]:
         elif source := _POLICY_SOURCE_RE.match(line):
             if in_installed:
                 origins.append(source.group("origin").strip())
+            elif not source.group("origin").strip().endswith(_DPKG_STATUS):
+                offered = True
         else:
             in_installed = stripped.startswith("***")
     flush()
@@ -194,7 +218,10 @@ def _from_files(packages: Sequence[Installed], dirs: Iterable[Path]) -> list[Rel
     out: list[ReleaseCandidate] = []
     for directory in dirs:
         for path in _executables(directory):
-            if path in claimed or _resolve(path) in claimed:
+            real = _resolve(path)
+            if path in claimed or real in claimed:
+                continue
+            if real != path and real.as_posix().startswith(_MANAGED_ROOTS):
                 continue
             origin = binaryinfo.inspect(path)
             if origin is not None:
@@ -204,10 +231,21 @@ def _from_files(packages: Sequence[Installed], dirs: Iterable[Path]) -> list[Rel
                 out.append(
                     ReleaseCandidate(origin.repo, name, origin.version, origin.evidence, path=path)
                 )
-            elif path.name in by_command:
+            elif path.name in by_command and not _is_launcher(path):
                 tool, repo = by_command[path.name]
                 out.append(ReleaseCandidate(repo, path.name, "", f"named like {tool}", path=path))
     return out
+
+
+def _is_launcher(path: Path) -> bool:
+    """A script that starts an installed package, as pip, npm and gem create. Scripts that are
+    published as a release and need nothing else (yt-dlp) are Python zip files."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(256)
+    except OSError:
+        return True
+    return head.startswith(b"#!") and not head.partition(b"\n")[2].startswith(b"PK")
 
 
 def _executables(directory: Path) -> list[Path]:

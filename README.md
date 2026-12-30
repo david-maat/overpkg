@@ -59,12 +59,14 @@ latest one.
 
 These are found by themselves, without running anything:
 
-- `.deb` packages with a GitHub homepage that no apt repository offers
-- pipx, uv and cargo installs from a GitHub URL, and mise `github:`, `ubi:` and `aqua:` tools
+- `.deb` packages with a GitHub homepage that no apt repository offers in any version
+- pipx, uv and cargo installs from a GitHub URL
 - Go binaries and AppImages that name their repository, and well-known tools by file name, in
   `~/.local/bin`, `~/bin`, `~/Applications`, `~/AppImages` and `/usr/local/bin`
 
-You can ignore ones you do not care about, and add repositories that are not found.
+Software that a package manager keeps up to date is left to the Updates page. You can add such
+a repository by hand to follow its changelogs, for example a `.deb` you downloaded although
+your distribution has the package too, or a mise tool. You can also ignore entries.
 
 An update is shown for review first, then installed the way your copy was:
 

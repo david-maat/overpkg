@@ -269,6 +269,7 @@ class ReleaseCandidate:
     manager: str | None = None
     package: str | None = None
     path: Path | None = None
+    managed: bool = False  # a package manager offers updates: only listed when added by hand
 
 
 @dataclass(frozen=True, slots=True)

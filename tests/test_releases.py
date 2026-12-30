@@ -158,6 +158,17 @@ async def test_detected_entries_leave_with_the_software(
     assert (await svc.releases(Inventory(()))).statuses == ()
 
 
+async def test_managed_software_is_listed_only_when_added(
+    svc: Service, detected: list[ReleaseCandidate]
+) -> None:
+    detected.append(DEB)
+    await svc.releases(inventory("1.0.0"))
+    detected[:] = [replace(DEB, managed=True)]
+    assert (await svc.releases(inventory("1.0.0"))).statuses == ()  # apt took over
+    assert (await svc.watch_release("o/tool", inventory=inventory("1.0.0"))).live
+    assert len((await svc.releases(inventory("1.0.0"))).statuses) == 1
+
+
 async def test_added_entry_is_linked_once_detected(
     svc: Service, detected: list[ReleaseCandidate]
 ) -> None:
@@ -324,6 +335,18 @@ def test_cache_keeps_assets(tmp_path: Path) -> None:
         store.release_cache_put(conn, "o/r", [entry], datetime.now(UTC))
         cached = store.release_cache_get(conn, "o/r")
     assert cached is not None and cached[1] == [entry]
+
+
+def test_upgrade_from_schema_v7_lets_detection_clean_up(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    entries = [WatchedRepo("o/a", "a"), WatchedRepo("o/b", "b", manager="apt", package="b")]
+    with closing(store.connect(path)) as conn:
+        for entry in entries:
+            store.watch_put(conn, entry)
+        conn.execute("PRAGMA user_version=7")
+        conn.commit()
+    with closing(store.connect(path)) as conn:
+        assert [w.auto for w in store.watch_list(conn)] == [False, True]
 
 
 def test_upgrade_from_schema_v6_keeps_the_list(tmp_path: Path) -> None:

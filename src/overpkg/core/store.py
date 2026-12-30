@@ -25,7 +25,7 @@ from overpkg.core.models import (
     WatchedRepo,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _STEP_KEYS: frozenset[str] = frozenset(
     {"manager", "op", "name", "version", "scope", "needs_root", "reversible"}
@@ -166,6 +166,11 @@ def _to_v7(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM release_cache")  # fetched before assets were kept
 
 
+def _to_v8(conn: sqlite3.Connection) -> None:
+    """Let detection drop entries it once suggested, such as packages of an apt repository."""
+    conn.execute("UPDATE watched_repos SET auto = 1 WHERE manager IS NOT NULL OR path IS NOT NULL")
+
+
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _to_v1,
     _to_v2,
@@ -174,6 +179,7 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _to_v5,
     _to_v6,
     _to_v7,
+    _to_v8,
 )
 
 

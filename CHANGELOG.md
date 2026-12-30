@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   show the changelogs of every release newer than the installed version, and install the latest
   release the way the current copy was installed.
 - Software installed from GitHub releases is found by itself: `.deb` files outside any apt
-  repository, pipx/uv/cargo installs from GitHub URLs, mise GitHub tools, Go binaries,
-  AppImages and well-known tools in the usual binary folders.
+  repository, pipx/uv/cargo installs from GitHub URLs, Go binaries, AppImages and well-known
+  tools in the usual binary folders. What a package manager keeps up to date is left out.
 
 ### Fixed
 
