@@ -100,17 +100,19 @@ class ReleasesPane(Vertical):
 
     # --- loading ------------------------------------------------------------------------
 
-    def load(self, inventory: Inventory, *, refresh: bool = False) -> None:
+    def load(self, inventory: Inventory | None, *, refresh: bool = False) -> None:
         """Compare what is installed with its releases, in the background."""
         self._inventory = inventory
         self._load(inventory, refresh)
 
     @work(exclusive=True, group="releases")
-    async def _load(self, inventory: Inventory, refresh: bool) -> None:
+    async def _load(self, inventory: Inventory | None, refresh: bool) -> None:
         table = self.query_one("#releases-table", DataTable)
         table.loading = True
         try:
-            report = await self.service.releases(inventory, refresh=refresh)
+            current = await self.service.inventory() if refresh or inventory is None else inventory
+            report = await self.service.releases(current, refresh=refresh)
+            self._inventory = current
         except Exception as exc:
             self.notify(describe_error(exc), severity="error")
             return
@@ -212,7 +214,7 @@ class ReleasesPane(Vertical):
             if not await self.app.push_screen_wait(review):
                 return
             needs_root = any(u.needs_root for u in updates)
-            if not root_gate(self.app, needs_root, helper=False):
+            if not root_gate(self.app, needs_root):
                 self.notify("Root authentication failed; nothing was changed", severity="warning")
                 return
             title.update(f"{update_title(updates)}…")
@@ -260,7 +262,7 @@ class ReleasesPane(Vertical):
             self.app.open_url(self._shown.url)
 
     def _reload(self, *, refresh: bool = False) -> None:
-        if self._inventory is not None:
+        if refresh or self._inventory is not None:
             self.load(self._inventory, refresh=refresh)
 
     @work(group="release-edit")

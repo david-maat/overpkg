@@ -48,6 +48,7 @@ class FileInstall:
     sha256: str
     old: Path
     target: Path
+    old_id: str
 
 
 @runtime_checkable

@@ -391,7 +391,7 @@ class ReleasesPage(QWidget):
 
     # --- loading ------------------------------------------------------------------------
 
-    def load(self, inventory: Inventory, *, refresh: bool = False) -> None:
+    def load(self, inventory: Inventory | None, *, refresh: bool = False) -> None:
         """Compare what is installed with its releases, on the worker thread."""
         self._inventory = inventory
         self._generation += 1
@@ -399,19 +399,24 @@ class ReleasesPage(QWidget):
         self.check_button.setEnabled(False)
         self.count_label.setText("Checking GitHub…")
 
+        async def check() -> tuple[Inventory, ReleaseReport]:
+            current = await self.service.inventory() if refresh or inventory is None else inventory
+            return current, await self.service.releases(current, refresh=refresh)
+
         self.runner.submit(
-            lambda: self.service.releases(inventory, refresh=refresh),
-            lambda report: self._loaded(report, generation),
+            check,
+            lambda result: self._loaded(result[0], result[1], generation),
             lambda exc: self._load_failed(exc, generation),
         )
 
     def reload(self, *, refresh: bool = False) -> None:
-        if self._inventory is not None:
+        if refresh or self._inventory is not None:
             self.load(self._inventory, refresh=refresh)
 
-    def _loaded(self, report: ReleaseReport, generation: int) -> None:
+    def _loaded(self, inventory: Inventory, report: ReleaseReport, generation: int) -> None:
         if generation != self._generation:
             return
+        self._inventory = inventory
         self.check_button.setEnabled(True)
         self._syncing = True
         try:

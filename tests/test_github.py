@@ -4,6 +4,7 @@ import urllib.request
 from email.message import Message
 from io import BytesIO
 from urllib.error import HTTPError
+from urllib.response import addinfourl
 
 import pytest
 
@@ -165,9 +166,9 @@ async def test_token_is_sent_but_never_on_redirects(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("GITHUB_TOKEN", "secret")
     seen: list[urllib.request.Request] = []
 
-    def respond(req: urllib.request.Request, timeout: float) -> BytesIO:
+    def respond(req: urllib.request.Request, timeout: float) -> addinfourl:
         seen.append(req)
-        return BytesIO(b"[]")
+        return addinfourl(BytesIO(b"[]"), Message(), req.full_url)
 
     monkeypatch.setattr(urllib.request, "urlopen", respond)
     assert await github.fetch_releases("o/r") == []
@@ -214,3 +215,58 @@ def test_parse_releases_keeps_installable_assets() -> None:
         ("tool-linux-amd64", digest, 3),
         ("tool.deb", "", 3),
     ]
+
+
+@pytest.mark.parametrize(
+    ("base", "releases"),
+    [
+        ("sdk/v1.0", [rel("desktop/v2.0")]),
+        ("sdk/v1.0", [rel("sdk/v2.0-rc1", pre=True), rel("desktop/v2.0")]),
+        ("v1.0", [rel("sdk/v2.0"), rel("desktop/v2.0")]),
+        ("v1.0", [rel("v2.0-rc1", pre=True), rel("desktop/v2.0")]),
+    ],
+)
+def test_comparable_does_not_substitute_another_series(base: str, releases: list[Release]) -> None:
+    assert github.comparable("o/r", releases, base, prereleases=False) == []
+
+
+def test_assets_follow_a_repository_rename_confirmed_by_github() -> None:
+    entry = {
+        "id": 123,
+        "tag_name": "v2",
+        "url": "https://api.github.com/repos/new/project/releases/123",
+        "html_url": "https://github.com/New/Project/releases/tag/v2",
+        "assets": [
+            {
+                "name": "project-linux",
+                "browser_download_url": "https://github.com/New/Project/releases/download/v2/project-linux",
+                "size": 20,
+            },
+            {
+                "name": "other-linux",
+                "browser_download_url": "https://github.com/elsewhere/project/releases/download/v2/other-linux",
+                "size": 20,
+            },
+            {
+                "name": "wrong-tag-linux",
+                "browser_download_url": "https://github.com/New/Project/releases/download/v1/wrong-tag-linux",
+                "size": 20,
+            },
+        ],
+    }
+    [release] = github.parse_releases("old/repo", [entry])
+    assert [a.name for a in release.assets] == ["project-linux"]
+    assert release.url == "https://github.com/new/project/releases/tag/v2"
+    [unverified] = github.parse_releases("old/repo", [{**entry, "url": ""}])
+    assert not unverified.assets
+
+
+async def test_release_api_refuses_a_response_from_another_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def respond(_req: urllib.request.Request, timeout: float) -> addinfourl:
+        return addinfourl(BytesIO(b"[]"), Message(), "https://elsewhere.invalid/releases")
+
+    monkeypatch.setattr(urllib.request, "urlopen", respond)
+    with pytest.raises(HttpError, match="redirected outside its origin"):
+        await github.fetch_releases("o/r")

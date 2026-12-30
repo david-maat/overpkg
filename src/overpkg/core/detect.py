@@ -15,6 +15,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from overpkg.core import binaryinfo
 from overpkg.core.adapter import Runner
@@ -90,14 +91,7 @@ def _from_sources(packages: Sequence[Installed]) -> list[ReleaseCandidate]:
     out: list[ReleaseCandidate] = []
     # mise keeps old versions installed; the one a config asks for is the one in use.
     for pkg in sorted(packages, key=lambda p: (not p.explicit, not p.binaries)):
-        repo = None
-        if pkg.manager == "mise":
-            match = _MISE_RE.fullmatch(pkg.name)
-            repo = parse_repo(match.group("repo")) if match else None
-        elif pkg.manager in ("pipx", "cargo"):
-            repo = _github_url(pkg.source)
-        elif pkg.manager == "uv-tool":
-            repo = _github_url(_uv_source(pkg))
+        repo = package_repo(pkg)
         if repo is not None:
             candidate = _candidate(pkg, repo, f"installed from GitHub by {pkg.manager}")
             if pkg.manager == "mise":  # packages are called "github:owner/name"
@@ -106,8 +100,39 @@ def _from_sources(packages: Sequence[Installed]) -> list[ReleaseCandidate]:
     return out
 
 
+def package_repo(pkg: Installed) -> str | None:
+    """The repository identified by the current language-manager installation."""
+    match pkg.manager:
+        case "mise":
+            match = _MISE_RE.fullmatch(pkg.name)
+            return parse_repo(match.group("repo")) if match else None
+        case "cargo":
+            return _github_url(pkg.source) if (pkg.source or "").startswith("git+") else None
+        case "pipx":
+            return _github_url(pkg.source)
+        case "uv-tool":
+            return _github_url(_uv_source(pkg))
+        case _:
+            return None
+
+
 def _github_url(source: str | None) -> str | None:
-    return parse_repo(source) if source and "github.com" in source else None
+    if not source:
+        return None
+    target = source.rpartition(" @ ")[2].removeprefix("git+")
+    if target.startswith(("github.com/", "www.github.com/")):
+        target = f"https://{target}"
+    try:
+        parts = urlsplit(target)
+        if parts.scheme not in ("https", "http", "ssh", "git"):
+            return None
+        if parts.hostname not in ("github.com", "www.github.com"):
+            return None
+    except ValueError:
+        return None
+    owner, _, rest = parts.path.lstrip("/").partition("/")
+    name = rest.partition("/")[0].partition("@")[0]
+    return parse_repo(f"https://github.com/{owner}/{name}")
 
 
 def _uv_source(pkg: Installed) -> str | None:
@@ -203,12 +228,19 @@ def _local_only(policy: str) -> dict[str, bool]:
 # --- loose files -------------------------------------------------------------------------
 
 
+def claimed_paths(packages: Sequence[Installed]) -> set[Path]:
+    """Executable paths owned by package managers, including link targets."""
+    return {
+        path
+        for pkg in packages
+        if pkg.manager != FILE_ADAPTER
+        for binary in pkg.binaries
+        for path in (binary, _resolve(binary))
+    }
+
+
 def _from_files(packages: Sequence[Installed], dirs: Iterable[Path]) -> list[ReleaseCandidate]:
-    claimed: set[Path] = set()
-    for pkg in packages:
-        if pkg.manager != FILE_ADAPTER:
-            for binary in pkg.binaries:
-                claimed |= {binary, _resolve(binary)}
+    claimed = claimed_paths(packages)
     by_command = {
         command: (tool, cast(str, entry["github"]))
         for tool, entry in load_curated().items()
@@ -233,7 +265,15 @@ def _from_files(packages: Sequence[Installed], dirs: Iterable[Path]) -> list[Rel
                 )
             elif path.name in by_command and not _is_launcher(path):
                 tool, repo = by_command[path.name]
-                out.append(ReleaseCandidate(repo, path.name, "", f"named like {tool}", path=path))
+                try:
+                    file_id = binaryinfo.file_identity(path.lstat())
+                except OSError:
+                    continue
+                out.append(
+                    ReleaseCandidate(
+                        repo, path.name, "", f"named like {tool}", path=path, file_id=file_id
+                    )
+                )
     return out
 
 

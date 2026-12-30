@@ -15,7 +15,6 @@ import json
 import lzma
 import os
 import re
-import shutil
 import stat
 import tarfile
 import tempfile
@@ -24,9 +23,9 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import IO, Any, cast
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from overpkg.core import assets, binaryinfo, http, store
+from overpkg.core import assets, binaryinfo, detect, github, http, store
 from overpkg.core.adapter import CommandResult, FileInstall, RootInstaller, Runner
 from overpkg.core.adapters import uv_tool
 from overpkg.core.binaryinfo import Program
@@ -38,6 +37,7 @@ from overpkg.core.models import (
     WatchedRepo,
 )
 from overpkg.core.runner import SubprocessRunner
+from overpkg.helper.install import replace_files
 
 type LineSink = Callable[[str], None]
 
@@ -74,24 +74,32 @@ def plan(
         raise CannotUpdate(f"the release has an unusual tag: {release.tag!r}")
     try:
         if watch.manager is not None:
-            pkg = next(
-                (p for p in packages if (p.manager, p.name) == (watch.manager, watch.package)),
-                None,
-            )
+            pkg = linked_package(watch, packages)
             if pkg is None:
                 raise CannotUpdate(f"{watch.package} is no longer installed with {watch.manager}")
             return _plan_package(watch, installed, release, pkg)
         if watch.path is not None:
-            return _plan_file(watch, installed, release, watch.path)
+            return _plan_file(watch, installed, release, watch.path, detect.claimed_paths(packages))
     except (OSError, ValueError) as exc:
         raise CannotUpdate(str(exc)) from exc
     raise CannotUpdate("overpkg did not find an installed copy of it")
+
+
+def linked_package(watch: WatchedRepo, packages: Sequence[Installed]) -> Installed | None:
+    matching = (p for p in packages if (p.manager, p.name) == (watch.manager, watch.package))
+    # mise can keep several versions around. Use the same version for notes and planning.
+    return min(matching, key=lambda p: (not p.explicit, not p.binaries), default=None)
 
 
 def _plan_package(
     watch: WatchedRepo, installed: str | None, release: Release, pkg: Installed
 ) -> ReleaseUpdate:
     warnings: list[str] = []
+    if (
+        pkg.manager in ("uv-tool", "pipx", "cargo", "mise")
+        and (detect.package_repo(pkg) or "").lower() != watch.repo.lower()
+    ):
+        raise CannotUpdate(f"cannot read how {pkg.manager} installed {pkg.name} from {watch.repo}")
     match pkg.manager:
         case "apt":
             return _plan_deb(watch, installed, release, pkg)
@@ -117,6 +125,7 @@ def _plan_package(
         (f"run {' '.join(argv)}",),
         tuple(warnings),
         argv=argv,
+        installation=pkg,
     )
 
 
@@ -127,9 +136,10 @@ def _retarget(url: str, repo: str, release: Release) -> str:
         return f"{git.group('base')}@{release.tag}{git.group('fragment') or ''}"
     path = urlsplit(url).path
     if "/releases/download/" in path:
-        asset = assets.same_file(path.rpartition("/")[2], release.assets)
+        filename = unquote(path.rpartition("/")[2])
+        asset = assets.same_file(filename, release.assets)
         if asset is None:
-            raise CannotUpdate(f"{release.tag} has no file like {path.rpartition('/')[2]}")
+            raise CannotUpdate(f"{release.tag} has no file like {filename}")
         return asset.url
     if "/archive/" in path:
         return f"https://github.com/{repo}/archive/refs/tags/{release.tag}.tar.gz"
@@ -234,35 +244,57 @@ def _plan_deb(
         asset=asset,
         package=pkg.name,
         arch=arch,
+        installation=pkg,
     )
 
 
 def _plan_file(
-    watch: WatchedRepo, installed: str | None, release: Release, path: Path
+    watch: WatchedRepo,
+    installed: str | None,
+    release: Release,
+    path: Path,
+    claimed: set[Path],
 ) -> ReleaseUpdate:
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode):
         raise CannotUpdate(f"{path} is a link to {path.resolve()}, part of a larger install")
-    if not stat.S_ISREG(info.st_mode) or info.st_mode & (stat.S_ISUID | stat.S_ISGID):
+    if not binaryinfo.ordinary_executable(info):
         raise CannotUpdate(f"{path} is not an ordinary program file")
+    if path in claimed or path.resolve() in claimed:
+        raise CannotUpdate(f"{path} now belongs to a package manager")
+    file_id = binaryinfo.file_identity(info)
+    origin = binaryinfo.inspect(path)
+    if origin is not None:
+        verified = origin.repo.lower() == watch.repo.lower()
+    else:
+        verified = file_id == watch.file_id
+    if not verified:
+        raise CannotUpdate(f"{path} could not be verified as an installation of {watch.repo}")
     old = binaryinfo.program(path)
     if old.script:
         asset = assets.pick_script(release.assets, path.name)
     elif old.machine in _MACHINES:
+        arch = _MACHINES[old.machine]
         asset = assets.pick_program(
-            release.assets,
-            filename=path.name,
-            repo=watch.repo,
-            arch=_MACHINES[old.machine],
-            appimage=old.appimage,
+            release.assets, filename=path.name, repo=watch.repo, arch=arch, appimage=old.appimage
         )
+        canonical = github.parse_repo(release.url)
+        if asset is None and canonical is not None and canonical.lower() != watch.repo.lower():
+            renamed = [
+                candidate
+                for candidate in release.assets
+                if (github.parse_repo(candidate.url) or "").lower() == canonical.lower()
+            ]
+            asset = assets.pick_program(
+                renamed, filename=path.name, repo=canonical, arch=arch, appimage=old.appimage
+            )
     else:
         raise CannotUpdate(f"{path} is not a kind of program overpkg can replace")
     if asset is None:
         kind = "AppImage" if old.appimage else "program"
         raise CannotUpdate(f"{release.tag} has no {kind} for this system")
     target = _new_path(path, asset, release) if old.appimage else path
-    if target != path and target.exists():
+    if target != path and os.path.lexists(target):
         raise CannotUpdate(f"{target} already exists")
     actions = [_download_action(asset), f"replace {path}"]
     warnings = list(_digest_warning(asset))
@@ -272,8 +304,13 @@ def _plan_file(
     needs_root = not os.access(path.parent, os.W_OK)
     if needs_root:
         actions[1] += ", as root"
+    siblings = ()
     if assets.is_archive(asset.name):
-        actions.append("also replace the project's other programs in that folder, if any")
+        siblings = _project_siblings(path, old, watch.repo, claimed)
+        actions.extend(
+            f"replace {sibling}{', as root' if needs_root else ''} if included in the archive"
+            for sibling, _ in siblings
+        )
     return ReleaseUpdate(
         watch.repo,
         watch.name,
@@ -286,7 +323,34 @@ def _plan_file(
         asset=asset,
         path=path,
         target=target,
+        file_id=file_id,
+        siblings=siblings,
     )
+
+
+def _project_siblings(
+    path: Path, old: Program, repo: str, claimed: set[Path]
+) -> tuple[tuple[Path, str], ...]:
+    try:
+        neighbors = sorted(path.parent.iterdir())
+    except OSError:
+        return ()
+    siblings: list[tuple[Path, str]] = []
+    for sibling in neighbors:
+        if sibling == path or sibling in claimed:
+            continue
+        try:
+            info = sibling.lstat()
+            if not binaryinfo.ordinary_executable(info) or sibling.resolve() in claimed:
+                continue
+            origin = binaryinfo.inspect(sibling)
+            if origin is None or origin.repo.lower() != repo.lower():
+                continue
+            if binaryinfo.program(sibling) == old:
+                siblings.append((sibling, binaryinfo.file_identity(info)))
+        except OSError:
+            continue
+    return tuple(siblings)
 
 
 def _new_path(path: Path, asset: ReleaseAsset, release: Release) -> Path:
@@ -405,7 +469,7 @@ async def _install_files(
     if update.needs_root:
         _check(await _root(root).install_files(files, on_line))
     else:
-        await asyncio.to_thread(_replace, files)
+        await asyncio.to_thread(replace_files, files)
     for f in files:
         on_line(f"Installed {f.target}")
 
@@ -413,46 +477,40 @@ async def _install_files(
 def _prepare(update: ReleaseUpdate, download: Path, work: Path) -> list[FileInstall]:
     """Unpack the new program, plus its siblings installed next to the old one."""
     path, target = update.path, update.target
-    if path is None or target is None:
+    if path is None or target is None or update.file_id is None:
         raise CannotUpdate("the update does not say which file to replace")
-    if path.is_symlink() or not path.is_file():
-        raise CannotUpdate(f"{path} changed since the update was planned")
+    _check_identity(path, update.file_id)
     old = binaryinfo.program(path)
+    replacements = {path: update.file_id}
     if not assets.is_archive(download.name):
         found = {path: download}
     else:
         unpacked = work / "unpacked"
         unpacked.mkdir()
-        found = _unpack(download, unpacked, path, old, update.repo)
+        replacements.update(update.siblings)
+        source_repo = github.parse_repo(update.asset.url) if update.asset is not None else None
+        found = _unpack(download, unpacked, path, old, source_repo or update.repo, update.siblings)
     files: list[FileInstall] = []
     for current, new in found.items():
+        identity = replacements[current]
+        _check_identity(current, identity)
         if binaryinfo.program(new) != binaryinfo.program(current):
             raise CannotUpdate(f"{download.name} has a different kind of program than {current}")
         with new.open("rb") as f:
             sha256 = hashlib.file_digest(f, "sha256").hexdigest()
-        files.append(FileInstall(new, sha256, current, target if current == path else current))
+        files.append(
+            FileInstall(new, sha256, current, target if current == path else current, identity)
+        )
     return files
 
 
-def _replace(files: Sequence[FileInstall]) -> None:
-    """Swap every file in one rename each, after all of them are in place."""
-    staged: list[tuple[Path, FileInstall]] = []
+def _check_identity(path: Path, identity: str) -> None:
     try:
-        for f in files:
-            fd, name = tempfile.mkstemp(prefix=f".{f.target.name}.", dir=f.target.parent)
-            staged.append((Path(name), f))
-            with os.fdopen(fd, "wb") as out, f.source.open("rb") as source:
-                shutil.copyfileobj(source, out)
-                out.flush()
-                os.fsync(out.fileno())
-            staged[-1][0].chmod(stat.S_IMODE(f.old.stat().st_mode))
-        for new, f in staged:
-            new.replace(f.target)
-            if f.target != f.old:
-                f.old.unlink()
-    finally:
-        for new, _ in staged:
-            new.unlink(missing_ok=True)
+        info = path.lstat()
+    except OSError as exc:
+        raise CannotUpdate(f"{path} changed since the update was planned") from exc
+    if not binaryinfo.ordinary_executable(info) or binaryinfo.file_identity(info) != identity:
+        raise CannotUpdate(f"{path} changed since the update was planned")
 
 
 # --- archives ------------------------------------------------------------------------------
@@ -460,7 +518,14 @@ def _replace(files: Sequence[FileInstall]) -> None:
 type Member = tuple[PurePosixPath, Callable[[], IO[bytes] | None]]
 
 
-def _unpack(archive: Path, dest: Path, path: Path, old: Program, repo: str) -> dict[Path, Path]:
+def _unpack(
+    archive: Path,
+    dest: Path,
+    path: Path,
+    old: Program,
+    repo: str,
+    siblings: Sequence[tuple[Path, str]],
+) -> dict[Path, Path]:
     """Extract the replacement for `path` and for its siblings: {installed file: new file}.
 
     Members are read one by one into files named by us, so paths and links inside an archive
@@ -477,23 +542,27 @@ def _unpack(archive: Path, dest: Path, path: Path, old: Program, repo: str) -> d
         raise CannotUpdate(f"{archive.name} contains no program for this system")
     programs.sort(key=lambda p: len(p[0].parts))  # prefer the top of the archive
 
-    def named(name: str) -> Path | None:
-        return next((out for member, out in programs if member.name == name), None)
+    def named(name: str) -> tuple[PurePosixPath, Path] | None:
+        return next((p for p in programs if p[0].name == name), None)
 
     # The exact name first: it is what a person copied out of the archive.
-    main = next((out for name in _ordered(path, wanted) if (out := named(name))), None)
+    main = next((p for name in _ordered(path, wanted) if (p := named(name))), None)
     if main is None:
         if len(programs) > 1:
             names = ", ".join(str(member) for member, _ in programs)
             raise CannotUpdate(f"cannot tell which program in {archive.name} to use: {names}")
-        main = programs[0][1]
-    found = {path: main}
-    for member, out in programs:
-        sibling = path.with_name(member.name)
-        if out == main or sibling in found or sibling.is_symlink() or not sibling.is_file():
-            continue
-        if binaryinfo.program(sibling) == old:
-            found[sibling] = out
+        main = programs[0]
+    found = {path: main[1]}
+    for sibling, _ in siblings:
+        matches = [
+            out
+            for member, out in programs
+            if member == main[0].with_name(sibling.name) and out != main[1]
+        ]
+        if len(matches) > 1:
+            raise CannotUpdate(f"{archive.name} has several copies of {sibling.name}")
+        if matches:
+            found[sibling] = matches[0]
     return found
 
 
@@ -532,7 +601,7 @@ def _members(archive: Path) -> Generator[list[Member]]:
                 yield [
                     (PurePosixPath(i.filename), lambda i=i: z.open(i))
                     for i in z.infolist()
-                    if not i.is_dir()
+                    if not i.is_dir() and stat.S_IFMT(i.external_attr >> 16) in (0, stat.S_IFREG)
                 ]
         elif ".tar." in name or name.endswith((".tgz", ".txz", ".tbz", ".tbz2")):
             with tarfile.open(archive) as t:

@@ -270,6 +270,7 @@ class ReleaseCandidate:
     package: str | None = None
     path: Path | None = None
     managed: bool = False  # a package manager offers updates: only listed when added by hand
+    file_id: str | None = None  # identity when the file was recognized only by name
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,6 +287,7 @@ class WatchedRepo:
     prereleases: bool = False
     auto: bool = False  # added by detection: dropped when the software is gone
     ignored: bool = False  # the user does not want to see it, although it is detected
+    file_id: str | None = None  # identity for a file recognized only by name
 
     @property
     def linked(self) -> bool:
@@ -318,6 +320,9 @@ class ReleaseUpdate:
     arch: str | None = None
     path: Path | None = None
     target: Path | None = None
+    file_id: str | None = None
+    siblings: tuple[tuple[Path, str], ...] = ()
+    installation: Installed | None = None
 
 
 @dataclass(frozen=True, slots=True)

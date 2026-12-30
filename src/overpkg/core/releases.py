@@ -84,20 +84,26 @@ def sync(
     read is not gone.
     """
     found = {c.repo.lower(): c for c in report.candidates}
-    unread = {f.manager for f in failures}
-    if report.failures:
-        unread.add("apt")  # the only part of detection that can fail
+    unread = unread_managers(report, failures)
     with closing(store.connect(store_path)) as conn:
         for entry in store.watch_list(conn):
             candidate = found.pop(entry.repo.lower(), None)
-            if candidate is not None and not (candidate.managed and entry.auto):
+            if entry.manager in unread:
+                continue
+            if candidate is not None and (entry.ignored or not (candidate.managed and entry.auto)):
+                # A lookalike at the same path cannot renew the previous file's provenance.
+                if candidate.file_id is not None and candidate.path == entry.path:
+                    continue
                 linked = _link(entry, candidate)
                 if linked != entry:
                     store.watch_put(conn, linked)
-            elif candidate is not None or (
-                entry.auto and not entry.ignored and entry.manager not in unread
-            ):
-                store.watch_remove(conn, entry.repo)
+            elif not entry.ignored:
+                if entry.auto:
+                    store.watch_remove(conn, entry.repo)
+                elif entry.manager is not None:
+                    store.watch_put(conn, replace(entry, manager=None, package=None))
+                # Keep the old path as a record so a later filename match cannot relink it.
+
         for candidate in found.values():
             if candidate.managed:
                 continue
@@ -105,11 +111,20 @@ def sync(
             store.watch_put(conn, _link(entry, candidate))
 
 
+def unread_managers(report: DetectionReport, failures: Sequence[AdapterFailure]) -> set[str]:
+    unread = {f.manager for f in failures}
+    if report.failures:
+        unread.add("apt")  # the only part of detection that can fail
+    return unread
+
+
 def _link(entry: WatchedRepo, candidate: ReleaseCandidate) -> WatchedRepo:
     """`entry` reading its version from `candidate`, the installed copy."""
     link = (candidate.manager, candidate.package, candidate.path)
     # A recorded version belongs to the copy it was recorded for.
-    same = not entry.linked or link == (entry.manager, entry.package, entry.path)
+    same = not entry.linked or (
+        link == (entry.manager, entry.package, entry.path) and entry.file_id == candidate.file_id
+    )
     return replace(
         entry,
         name=candidate.name,
@@ -117,6 +132,7 @@ def _link(entry: WatchedRepo, candidate: ReleaseCandidate) -> WatchedRepo:
         manager=candidate.manager,
         package=candidate.package,
         path=candidate.path,
+        file_id=candidate.file_id,
     )
 
 
@@ -124,7 +140,12 @@ def _link(entry: WatchedRepo, candidate: ReleaseCandidate) -> WatchedRepo:
 
 
 async def check(
-    packages: Sequence[Installed], store_path: Path | None, *, refresh: bool = False
+    packages: Sequence[Installed],
+    store_path: Path | None,
+    detection: DetectionReport,
+    unread: set[str],
+    *,
+    refresh: bool = False,
 ) -> ReleaseReport:
     """Compare every repository on the list with its releases. `refresh` skips the cache.
 
@@ -133,6 +154,7 @@ async def check(
     releases is left out: there is nothing to follow.
     """
     limit = asyncio.Semaphore(_MAX_CONCURRENCY)
+    candidates = {c.repo.lower(): c for c in detection.candidates}
 
     async def one(watch: WatchedRepo) -> tuple[ReleaseStatus | None, AdapterFailure | None]:
         async with limit:
@@ -144,7 +166,16 @@ async def check(
             if watch.auto and watch.seen is None:  # first seen now: what exists is not new
                 watch = replace(watch, seen=_newest_tag(watch, releases))
                 _put(watch, store_path)
-            return await asyncio.to_thread(_status, watch, packages, releases, checked), failure
+            status = await asyncio.to_thread(
+                _status,
+                watch,
+                packages,
+                releases,
+                checked,
+                candidates.get(watch.repo.lower()),
+                unread,
+            )
+            return status, failure
 
     results = await asyncio.gather(*(one(w) for w in watched(store_path)))
     return ReleaseReport(
@@ -189,10 +220,8 @@ async def _releases(
 def _live_version(watch: WatchedRepo, packages: Sequence[Installed]) -> str | None:
     """The version the watched package or file has right now, or None."""
     if watch.manager is not None:
-        found = [p for p in packages if (p.manager, p.name) == (watch.manager, watch.package)]
-        # mise keeps old versions installed; prefer the one that is in use.
-        found.sort(key=lambda p: (not p.explicit, not p.binaries))
-        return found[0].version or None if found else None
+        pkg = release_update.linked_package(watch, packages)
+        return (pkg.version or None) if pkg is not None else None
     if watch.path is not None:
         origin = binaryinfo.inspect(watch.path)
         if origin is not None and origin.repo.lower() == watch.repo.lower():
@@ -200,16 +229,33 @@ def _live_version(watch: WatchedRepo, packages: Sequence[Installed]) -> str | No
     return None
 
 
+def _link_problem(watch: WatchedRepo, candidate: ReleaseCandidate | None, unread: set[str]) -> str:
+    if watch.manager in unread:
+        return f"could not verify the {watch.manager} installation"
+    if watch.linked and (
+        candidate is None
+        or (watch.manager, watch.package, watch.path, watch.file_id)
+        != (candidate.manager, candidate.package, candidate.path, candidate.file_id)
+    ):
+        return "could not verify the original installation"
+    return ""
+
+
 def _status(
     watch: WatchedRepo,
     packages: Sequence[Installed],
     releases: list[Release],
     checked: datetime | None,
+    candidate: ReleaseCandidate | None,
+    unread: set[str],
 ) -> ReleaseStatus:
     """The comparison, plus how to update when there is something to update to."""
-    status = _compare(watch, _live_version(watch, packages), releases, checked)
+    blocked = _link_problem(watch, candidate, unread)
+    status = _compare(watch, None if blocked else _live_version(watch, packages), releases, checked)
     if status.latest is None or not (status.new or status.installed is None):
         return status
+    if blocked:
+        return replace(status, blocked=blocked)
     try:
         update = release_update.plan(watch, status.installed, status.latest, packages)
     except CannotUpdate as exc:
@@ -244,6 +290,7 @@ async def watch(
     candidate: ReleaseCandidate | None,
     packages: Sequence[Installed],
     store_path: Path | None,
+    unread: set[str],
     *,
     version: str | None = None,
     prereleases: bool = False,
@@ -262,15 +309,17 @@ async def watch(
     previous = next((w for w in _entries(store_path) if w.repo.lower() == repo.lower()), None)
     if previous is not None:  # changing an entry must not forget what is known about it
         entry = replace(previous, prereleases=prereleases, ignored=False)
-    if version is not None:
-        entry = replace(entry, version=_checked_version(version))
     if candidate is not None:
-        # Asked for by hand, so it stays although a package manager updates it too.
-        entry = replace(_link(entry, candidate), auto=entry.auto and not candidate.managed)
+        entry = _link(entry, candidate)
+    if version is not None:
+        recorded = _checked_version(version)
+        if candidate is None or not candidate.version:
+            entry = replace(entry, version=recorded)
+    entry = replace(entry, auto=False)
     if entry.seen is None:
         entry = replace(entry, seen=_newest_tag(entry, releases))
     _put(entry, store_path)
-    return await asyncio.to_thread(_status, entry, packages, releases, checked)
+    return await asyncio.to_thread(_status, entry, packages, releases, checked, candidate, unread)
 
 
 def unwatch(repo: str, store_path: Path | None) -> None:
@@ -287,15 +336,31 @@ def unwatch(repo: str, store_path: Path | None) -> None:
 def updated(update: ReleaseUpdate, store_path: Path | None) -> None:
     """Record what `update` installed."""
     entry = _find(store_path, update.repo)
-    _put(replace(entry, version=update.tag, path=update.target or entry.path), store_path)
+    file_id = entry.file_id
+    if update.target is not None and file_id is not None:
+        file_id = binaryinfo.file_identity(update.target.lstat())
+    _put(
+        replace(entry, version=update.tag, path=update.target or entry.path, file_id=file_id),
+        store_path,
+    )
 
 
 async def set_version(
-    repo: str, version: str | None, packages: Sequence[Installed], store_path: Path | None
+    repo: str,
+    version: str | None,
+    packages: Sequence[Installed],
+    store_path: Path | None,
+    detection: DetectionReport,
+    unread: set[str],
 ) -> ReleaseStatus:
     """Record which version is installed now; None means the newest release."""
     entry = _find(store_path, repo)
-    live = await asyncio.to_thread(_live_version, entry, packages)
+    candidate = next(
+        (c for c in detection.candidates if c.repo.lower() == entry.repo.lower()), None
+    )
+    live = None
+    if not _link_problem(entry, candidate, unread):
+        live = await asyncio.to_thread(_live_version, entry, packages)
     if live is not None:
         source = entry.manager or str(entry.path)
         raise ValueError(f"{entry.repo}: the installed version ({live}) is read from {source}")
@@ -307,7 +372,7 @@ async def set_version(
         version = latest.tag
     entry = replace(entry, version=_checked_version(version))
     _put(entry, store_path)
-    return await asyncio.to_thread(_status, entry, packages, releases, checked)
+    return await asyncio.to_thread(_status, entry, packages, releases, checked, candidate, unread)
 
 
 def _checked_version(version: str) -> str:

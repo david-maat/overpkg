@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from overpkg.core import http, release_update, store
+from overpkg.core import binaryinfo, http, release_update, store
 from overpkg.core.adapter import CommandResult, FileInstall
 from overpkg.core.models import (
     Installed,
@@ -28,6 +28,8 @@ from overpkg.core.release_update import CannotUpdate
 from overpkg.core.service import Service
 from overpkg.helper import install as scripts
 from tests.fakes import RecordingRunner
+from tests.test_detect import elf as elf_with_sections
+from tests.test_detect import go_info
 
 BASE = "https://github.com/o/tool/releases/download/v2.0"
 
@@ -88,8 +90,9 @@ def program(tmp_path: Path, name: str = "tool", data: bytes | None = None) -> Pa
 
 
 def plan_file(path: Path, web: dict[str, bytes], tag: str = "v2.0") -> ReleaseUpdate:
+    file_id = binaryinfo.file_identity(path.lstat()) if path.exists() else None
     return release_update.plan(
-        WatchedRepo("o/tool", path.name, path=path), "1.0", release(web, tag), []
+        WatchedRepo("o/tool", path.name, path=path, file_id=file_id), "1.0", release(web, tag), []
     )
 
 
@@ -129,19 +132,50 @@ async def test_replaces_a_program(
     assert list((store.cache_dir() / "downloads").iterdir()) == []
 
 
-async def test_updates_siblings_from_the_same_archive(
+def project_binary(repo: str) -> bytes:
+    return elf_with_sections({".go.buildinfo": go_info(f"mod\tgithub.com/{repo}\tv1.0")})
+
+
+async def test_archive_replaces_only_the_reviewed_project_files(
     tmp_path: Path, web: dict[str, bytes]
 ) -> None:
-    path, sibling = program(tmp_path), program(tmp_path, "toolx")
-    script = program(tmp_path, "helper", b"#!/bin/sh")
-    members = {"d/tool": elf("new"), "d/toolx": elf("newx"), "d/helper": elf("h"), "d/z": elf("z")}
-    web["tool-linux-amd64.tar.gz"] = tar(members)
-    update = plan_file(path, web)
-    assert "other programs" in update.actions[-1]
+    path = program(tmp_path)
+    sibling = program(tmp_path, "toolx", project_binary("o/tool"))
+    unknown = program(tmp_path, "helper")
+    unrelated = program(tmp_path, "unrelated", project_binary("elsewhere/project"))
+    owned = program(tmp_path, "owned", project_binary("o/tool"))
+    web["tool-linux-amd64.tar.gz"] = tar(
+        {
+            "d/tool": elf("new"),
+            "d/toolx": elf("newx"),
+            "d/helper": elf("h"),
+            "d/unrelated": elf("u"),
+            "d/owned": elf("o"),
+        }
+    )
+    package = Installed("cargo", "owned", "1.0", Scope.USER, (owned,))
+    watch = WatchedRepo("o/tool", "tool", path=path, file_id=binaryinfo.file_identity(path.stat()))
+    update = release_update.plan(watch, "1.0", release(web), [package])
+    assert update.actions[2:] == (f"replace {sibling} if included in the archive",)
     await run(update)
     assert (path.read_bytes(), sibling.read_bytes()) == (elf("new"), elf("newx"))
-    assert script.read_bytes() == b"#!/bin/sh"
-    assert not path.with_name("z").exists()
+    assert unknown.read_bytes() == elf("old")
+    assert unrelated.read_bytes() == project_binary("elsewhere/project")
+    assert owned.read_bytes() == project_binary("o/tool")
+
+
+async def test_archive_rejects_a_reviewed_sibling_that_changed(
+    tmp_path: Path, web: dict[str, bytes]
+) -> None:
+    path = program(tmp_path)
+    sibling = program(tmp_path, "toolx", project_binary("o/tool"))
+    web["tool-linux-amd64.tar.gz"] = tar({"tool": elf("new"), "toolx": elf("newx")})
+    update = plan_file(path, web)
+    sibling.write_bytes(elf("unrelated"))
+    with pytest.raises(CannotUpdate, match="changed since"):
+        await run(update)
+    assert path.read_bytes() == elf("old")
+    assert sibling.read_bytes() == elf("unrelated")
 
 
 async def test_only_program_in_an_archive_may_have_another_name(
@@ -245,7 +279,7 @@ async def test_file_that_became_a_link_is_left_alone(tmp_path: Path, web: dict[s
 
 
 class ScriptRoot:
-    """Runs the real root scripts as the test user."""
+    """Runs the file installer as the test user."""
 
     def __init__(self) -> None:
         self.debs: list[tuple[str, str]] = []
@@ -259,15 +293,15 @@ class ScriptRoot:
     async def install_files(
         self, files: Sequence[FileInstall], on_line: Callable[[str], None]
     ) -> CommandResult:
-        done = files_script(*files)
-        return CommandResult(("sh",), done.returncode, "", done.stderr)
+        rc = scripts.run(scripts.files_args(files), {})
+        return CommandResult(("install-files",), rc, "", "")
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write everywhere")
 async def test_program_in_a_system_folder_needs_root(
     tmp_path: Path, web: dict[str, bytes], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path, sibling = program(tmp_path), program(tmp_path, "toolx")
+    path, sibling = program(tmp_path), program(tmp_path, "toolx", project_binary("o/tool"))
     web["tool-linux-amd64.tar.gz"] = tar({"tool": elf("new"), "toolx": elf("newx")})
     monkeypatch.setattr(os, "access", lambda *_a: False)
     update = plan_file(path, web)
@@ -279,34 +313,86 @@ async def test_program_in_a_system_folder_needs_root(
     assert path.stat().st_mode & 0o777 == 0o750
 
 
-def files_script(*files: FileInstall) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(scripts.files_argv(files), capture_output=True, text=True, check=False)
+def replacement(new: Path, sha256: str, old: Path, target: Path | None = None) -> FileInstall:
+    return FileInstall(new, sha256, old, target or old, binaryinfo.file_identity(old.lstat()))
 
 
-def test_files_script_checks_all_before_replacing_any(tmp_path: Path) -> None:
+def test_installer_checks_all_before_replacing_any(tmp_path: Path) -> None:
     new = tmp_path / "new file"
     new.write_bytes(b"new")
     sha256 = hashlib.sha256(b"new").hexdigest()
     a, b = program(tmp_path, "a"), program(tmp_path, "-b c")
-    done = files_script(FileInstall(new, sha256, a, a), FileInstall(new, "0" * 64, b, b))
-    assert done.returncode == 1 and "nothing was installed" in done.stderr
+    with pytest.raises(ValueError, match="nothing was installed"):
+        scripts.replace_files(
+            [replacement(new, sha256, a), replacement(new, "0" * 64, b)], privileged=True
+        )
     assert a.read_bytes() == b.read_bytes() == elf("old")
     assert len(list(a.parent.iterdir())) == 2
-    done = files_script(
-        FileInstall(new, sha256, a, a.with_name("a2")), FileInstall(new, sha256, b, b)
+    scripts.replace_files(
+        [replacement(new, sha256, a, a.with_name("a2")), replacement(new, sha256, b)],
+        privileged=True,
     )
-    assert done.returncode == 0, done.stderr
     assert sorted(p.name for p in a.parent.iterdir()) == ["-b c", "a2"]
     assert b.read_bytes() == b"new"
+    assert b.stat().st_mode & 0o7777 == 0o750
 
 
-def test_scripts_refuse_odd_arguments() -> None:
+@pytest.mark.parametrize("kind", ["directory", "dangling link"])
+def test_installer_does_not_replace_an_existing_rename_target(tmp_path: Path, kind: str) -> None:
+    old = program(tmp_path)
+    new = tmp_path / "new"
+    new.write_bytes(b"new")
+    target = old.with_name("new-name")
+    if kind == "directory":
+        target.mkdir()
+    else:
+        target.symlink_to("missing")
+    with pytest.raises(ValueError, match="already exists"):
+        scripts.replace_files(
+            [replacement(new, hashlib.sha256(b"new").hexdigest(), old, target)], privileged=True
+        )
+    assert old.read_bytes() == elf("old")
+    assert list(target.iterdir()) == [] if kind == "directory" else target.is_symlink()
+
+
+def test_installer_revalidates_destination_mode_and_identity(tmp_path: Path) -> None:
+    old = program(tmp_path)
+    new = tmp_path / "new"
+    new.write_bytes(b"new")
+    sha256 = hashlib.sha256(b"new").hexdigest()
+    update = replacement(new, sha256, old)
+    old.write_bytes(elf("different"))
+    with pytest.raises(ValueError, match="changed since"):
+        scripts.replace_files([update], privileged=True)
+    old.chmod(0o4750)
+    with pytest.raises(ValueError, match="ordinary executable"):
+        scripts.replace_files([replacement(new, sha256, old)], privileged=True)
+    assert old.read_bytes() == elf("different")
+
+
+def test_installer_requires_a_trusted_destination_directory(tmp_path: Path) -> None:
+    old = program(tmp_path)
+    new = tmp_path / "new"
+    new.write_bytes(b"new")
+    sha256 = hashlib.sha256(b"new").hexdigest()
+    old.parent.chmod(0o777)
+    with pytest.raises(ValueError, match="writable by other users"):
+        scripts.replace_files([replacement(new, sha256, old)], privileged=True)
+    old.parent.chmod(0o755)
+    alias = tmp_path / "link"
+    alias.symlink_to(old.parent, target_is_directory=True)
+    with pytest.raises(OSError):
+        scripts.replace_files([replacement(new, sha256, alias / old.name)], privileged=True)
+    assert old.read_bytes() == elf("old")
+
+
+def test_installer_refuses_odd_arguments() -> None:
     with pytest.raises(ValueError, match="absolute"):
-        scripts.deb_argv(Path("x.deb"), "0" * 64)
+        scripts.deb_args(Path("x.deb"), "0" * 64)
     with pytest.raises(ValueError, match="digest"):
-        scripts.deb_argv(Path("/x.deb"), "$(id)")
+        scripts.deb_args(Path("/x.deb"), "$(id)")
     with pytest.raises(ValueError, match="no files"):
-        scripts.files_argv([])
+        scripts.files_args([])
 
 
 # --- packages ----------------------------------------------------------------------------
@@ -473,3 +559,78 @@ async def test_service_continues_after_a_failure_and_records_versions(
     assert events[-1] == ("step-done", "ok")
     with closing(store.connect(db)) as conn:
         assert store.watch_list(conn)[0].version == "v2.0"
+
+
+def test_plans_an_asset_named_after_the_verified_renamed_repository(tmp_path: Path) -> None:
+    from overpkg.core.github import parse_releases
+
+    path = program(tmp_path)
+    [published] = parse_releases(
+        "o/tool",
+        [
+            {
+                "id": 123,
+                "tag_name": "v2.0",
+                "url": "https://api.github.com/repos/new/project/releases/123",
+                "html_url": "https://github.com/new/project/releases/tag/v2.0",
+                "assets": [
+                    {
+                        "name": "project-linux-amd64",
+                        "browser_download_url": "https://github.com/new/project/releases/download/v2.0/project-linux-amd64",
+                        "size": 20,
+                    }
+                ],
+            }
+        ],
+    )
+    watch = WatchedRepo("o/tool", "tool", path=path, file_id=binaryinfo.file_identity(path.stat()))
+    update = release_update.plan(watch, "1.0", published, [])
+    assert update.asset == published.assets[0]
+    assert update.path == path
+
+
+def test_installer_rechecks_destination_after_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = program(tmp_path)
+    new = tmp_path / "new"
+    new.write_bytes(b"new")
+    sha256 = hashlib.sha256(b"new").hexdigest()
+    copy = scripts._copy_verified
+
+    def change_destination(*args) -> None:
+        copy(*args)
+        old.write_bytes(elf("changed while staging"))
+
+    monkeypatch.setattr(scripts, "_copy_verified", change_destination)
+    with pytest.raises(ValueError, match="changed since"):
+        scripts.replace_files([replacement(new, sha256, old)], privileged=True)
+    assert old.read_bytes() == elf("changed while staging")
+    assert list(old.parent.iterdir()) == [old]
+
+
+def test_deb_installer_passes_only_a_verified_private_copy_to_apt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from overpkg.helper.__main__ import HELPER_ENV
+
+    source = tmp_path / "source.deb"
+    source.write_bytes(b"test package")
+    digest = hashlib.sha256(b"test package").hexdigest()
+    staged: list[Path] = []
+
+    def apt(argv: Sequence[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        assert argv[:4] == ("apt-get", "install", "-y", "--no-remove")
+        path = Path(argv[-1])
+        assert path != source and path.read_bytes() == b"test package"
+        assert path.stat().st_mode & 0o777 == 0o644
+        assert path.parent.stat().st_mode & 0o777 == 0o755
+        assert kwargs["env"] == HELPER_ENV
+        staged.append(path)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(scripts.subprocess, "run", apt)
+    assert scripts.run(scripts.deb_args(source, "0" * 64), HELPER_ENV) == 1
+    assert staged == []
+    assert scripts.run(scripts.deb_args(source, digest), HELPER_ENV) == 0
+    assert len(staged) == 1 and not staged[0].parent.exists()

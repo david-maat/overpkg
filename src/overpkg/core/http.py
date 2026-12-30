@@ -11,6 +11,7 @@ import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from overpkg import __version__
 
@@ -28,13 +29,15 @@ class HttpError(Exception):
         self.status = status
 
 
-def _get(url: str, timeout: float, headers: Mapping[str, str]) -> str:
+def _get(url: str, timeout: float, headers: Mapping[str, str], same_origin: bool) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     for name, value in headers.items():
         # Unredirected: a token must never follow a redirect to another host.
         req.add_unredirected_header(name, value)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if same_origin and urlsplit(resp.geturl())[:2] != urlsplit(url)[:2]:
+                raise HttpError(f"GET {url}: redirected outside its origin")
             return resp.read().decode("utf-8")
     except OSError as exc:  # URLError and HTTPError are OSError subclasses
         status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
@@ -42,15 +45,25 @@ def _get(url: str, timeout: float, headers: Mapping[str, str]) -> str:
 
 
 async def get_text(
-    url: str, *, socket_timeout: float = 10.0, headers: Mapping[str, str] | None = None
+    url: str,
+    *,
+    socket_timeout: float = 10.0,
+    headers: Mapping[str, str] | None = None,
+    same_origin: bool = False,
 ) -> str:
-    return await asyncio.to_thread(_get, url, socket_timeout, headers or {})
+    return await asyncio.to_thread(_get, url, socket_timeout, headers or {}, same_origin)
 
 
 async def get_json(
-    url: str, *, socket_timeout: float = 10.0, headers: Mapping[str, str] | None = None
+    url: str,
+    *,
+    socket_timeout: float = 10.0,
+    headers: Mapping[str, str] | None = None,
+    same_origin: bool = False,
 ) -> Any:
-    return json.loads(await get_text(url, socket_timeout=socket_timeout, headers=headers))
+    return json.loads(
+        await get_text(url, socket_timeout=socket_timeout, headers=headers, same_origin=same_origin)
+    )
 
 
 # --- files -------------------------------------------------------------------------------

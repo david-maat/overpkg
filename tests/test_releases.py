@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -23,7 +24,7 @@ from overpkg.core.models import (
     WatchedRepo,
 )
 from overpkg.core.service import Service
-from tests.fakes import RecordingRunner, release
+from tests.fakes import FakeAdapter, RecordingRunner, release
 
 
 class FakeGitHub:
@@ -343,6 +344,7 @@ def test_upgrade_from_schema_v7_lets_detection_clean_up(tmp_path: Path) -> None:
     with closing(store.connect(path)) as conn:
         for entry in entries:
             store.watch_put(conn, entry)
+        conn.execute("ALTER TABLE watched_repos DROP COLUMN file_id")
         conn.execute("PRAGMA user_version=7")
         conn.commit()
     with closing(store.connect(path)) as conn:
@@ -356,6 +358,7 @@ def test_upgrade_from_schema_v6_keeps_the_list(tmp_path: Path) -> None:
         store.release_cache_put(conn, "o/r", [], datetime.now(UTC))
         conn.execute("ALTER TABLE watched_repos DROP COLUMN auto")
         conn.execute("ALTER TABLE watched_repos DROP COLUMN ignored")
+        conn.execute("ALTER TABLE watched_repos DROP COLUMN file_id")
         conn.execute("PRAGMA user_version=6")
         conn.commit()
     with closing(store.connect(path)) as conn:
@@ -382,3 +385,72 @@ def test_upgrade_from_schema_v5_keeps_the_journal(tmp_path: Path) -> None:
     with closing(store.connect(path)) as conn:
         assert store.watch_list(conn) == []
         assert store.journal_get(conn, entry).tool == "fd"
+
+
+async def test_manual_cargo_watch_detaches_after_switch_to_registry(
+    tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(detect, "default_dirs", tuple)
+    runner = RecordingRunner()
+    cargo = Installed("cargo", "tool", "1.0.0", Scope.USER, source="git+https://github.com/o/tool")
+    packages = [cargo]
+    svc = Service([FakeAdapter("cargo", packages)], runner, store_path=tmp_path / "list.db")
+    initial = await svc.watch_release("o/tool")
+    assert initial.update is not None
+    failed = Inventory((), (AdapterFailure("cargo", "receipt is temporarily unreadable"),))
+    [unreadable] = (await svc.releases(failed)).statuses
+    assert unreadable.watch.manager == "cargo"
+    assert unreadable.update is None
+    assert "could not verify" in unreadable.blocked
+    [recovered] = (await svc.releases(Inventory((cargo,)))).statuses
+    assert recovered.update is not None
+    packages[:] = [replace(cargo, source="crates.io")]
+    [result] = await svc.update_releases([initial.update])
+    assert not result.ok and "could not verify the cargo installation" in result.error
+    assert not runner.calls
+    [stale] = (await svc.releases()).statuses
+    assert not stale.watch.linked
+    assert stale.update is None
+    assert stale.new and not stale.live
+
+
+async def test_manual_loose_file_watch_does_not_accept_a_same_name_replacement(
+    tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_release_update import elf, program
+
+    project = "burntsushi/ripgrep"
+    asset = ReleaseAsset("ripgrep-linux-amd64", "https://example.invalid", 100)
+    gh.repos[project] = [replace(release("v2.0"), assets=(asset,)), release("v1.0")]
+    path = program(tmp_path, "rg")
+    monkeypatch.setattr(detect, "default_dirs", lambda: (path.parent,))
+    svc = Service([], RecordingRunner(), store_path=tmp_path / "list.db")
+    initial = await svc.watch_release(project, version="1.0")
+    assert initial.update is not None
+    assert initial.watch.file_id is not None
+    retired = path.with_name("retired")
+    await asyncio.to_thread(path.rename, retired)
+    [missing] = (await svc.releases()).statuses
+    assert missing.update is None
+    await asyncio.to_thread(path.write_bytes, elf("unrelated"))
+    await asyncio.to_thread(path.chmod, 0o750)
+    [stale] = (await svc.releases()).statuses
+    assert stale.new and stale.update is None
+    assert "original installation" in stale.blocked
+    assert not stale.watch.auto
+    confirmed = await svc.watch_release(project, version="1.0")
+    assert confirmed.update is not None and confirmed.watch.file_id != initial.watch.file_id
+
+
+async def test_ignore_survives_apt_starting_to_offer_updates(
+    svc: Service, detected: list[ReleaseCandidate]
+) -> None:
+    detected.append(DEB)
+    await svc.releases(inventory("1.0.0"))
+    svc.unwatch_release("tool")
+    detected[:] = [replace(DEB, managed=True)]
+    managed = await svc.releases(inventory("1.0.0"))
+    assert not managed.statuses and [entry.repo for entry in managed.ignored] == ["o/tool"]
+    detected[:] = [DEB]
+    local = await svc.releases(inventory("1.0.0"))
+    assert not local.statuses and [entry.repo for entry in local.ignored] == ["o/tool"]

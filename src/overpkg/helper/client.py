@@ -389,26 +389,30 @@ class HelperClient:
         results.append(StepResult(step=next_step, ok=False, returncode=rc, stderr=stderr))
         return results
 
-    # Downloaded releases (`RootInstaller`). No overpkg code runs as root for these, only the
-    # fixed scripts in `overpkg.helper.install`, so the helper's trust check does not apply.
-
     async def install_deb(
         self, path: Path, sha256: str, on_line: Callable[[str], None]
     ) -> CommandResult:
-        return await self._run_script(install.deb_argv(path, sha256), on_line)
+        return await self._run_install(install.deb_args(path, sha256), on_line)
 
     async def install_files(
         self, files: Sequence[FileInstall], on_line: Callable[[str], None]
     ) -> CommandResult:
-        return await self._run_script(install.files_argv(files), on_line)
+        return await self._run_install(install.files_args(files), on_line)
 
-    async def _run_script(
-        self, script: Sequence[str], on_line: Callable[[str], None]
+    async def _run_install(
+        self, args: Sequence[str], on_line: Callable[[str], None]
     ) -> CommandResult:
-        prefix = launch_prefix(
-            self.launcher, isatty=self._isatty, noninteractive=self.noninteractive
-        )
-        proc = await self._spawn_script([*prefix, *script])
+        (self._verify or verify_helper_trust)(self._python)
+        argv = [
+            *helper_argv(
+                self.launcher,
+                python=self._python,
+                isatty=self._isatty,
+                noninteractive=self.noninteractive,
+            ),
+            *args,
+        ]
+        proc = await self._spawn_script(argv)
         output: list[str] = []
         returncode: int | None = None
         try:
@@ -422,7 +426,7 @@ class HelperClient:
                 returncode = await _kill_and_wait(proc)
         if returncode in _PKEXEC_AUTH_CODES and not output:
             output.append("authorization failed or was cancelled")
-        return CommandResult((*prefix, *script), returncode, "", "\n".join(output))
+        return CommandResult(tuple(argv), returncode, "", "\n".join(output))
 
 
 def _failure_stderr(

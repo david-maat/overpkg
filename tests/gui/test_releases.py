@@ -203,11 +203,16 @@ def test_set_version_and_remove(qtbot, make_page) -> None:
     assert "cli/cli" not in repos(page)
 
 
-def test_check_now_skips_the_cache(qtbot, make_page) -> None:
+@pytest.mark.parametrize("hourly", [False, True])
+def test_recheck_refreshes_inventory_and_skips_the_cache(qtbot, make_page, hourly: bool) -> None:
     page, fake = make_page()
-    page.check_button.click()
+    if hourly:
+        page._timer.timeout.emit()
+    else:
+        page.check_button.click()
     idle(qtbot, page)
     assert [arg for name, arg in fake.calls if name == "releases"] == [False, True]
+    assert fake.called() == ["releases", "inventory", "releases"]
     assert page.check_button.isEnabled()
 
 

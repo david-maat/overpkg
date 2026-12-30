@@ -485,7 +485,14 @@ def test_helper_env_is_fixed_and_clean() -> None:
     assert "HOME" not in env
     assert "PYTHONPATH" not in env
     assert not any(k.startswith("PYTHON") for k in env)
-    assert env["PATH"] == "/usr/sbin:/usr/bin:/sbin:/bin"
+    assert env["PATH"].split(":") == [
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+        "/run/current-system/sw/bin",
+        "/run/current-system/sw/sbin",
+    ]
     assert env["LC_ALL"] == "C.UTF-8"
     assert env["LANG"] == "C.UTF-8"
     assert env["DEBIAN_FRONTEND"] == "noninteractive"

@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Sequence
 from typing import cast
+from urllib.parse import quote, unquote, urlsplit
 
 from overpkg.core import http
 from overpkg.core.assets import usable
@@ -60,7 +61,7 @@ async def fetch_releases(repo: str) -> list[Release]:
         headers["Authorization"] = f"Bearer {token}"
     try:
         data: object = await http.get_json(
-            f"{API}/repos/{repo}/releases?per_page={PAGE_SIZE}", headers=headers
+            f"{API}/repos/{repo}/releases?per_page={PAGE_SIZE}", headers=headers, same_origin=True
         )
     except HttpError as exc:
         raise HttpError(_explain(repo, exc, token is not None), status=exc.status) from exc
@@ -92,6 +93,7 @@ def parse_releases(repo: str, data: object) -> list[Release]:
         tag = _text(entry.get("tag_name"))
         if entry.get("draft") is True or not tag:
             continue
+        canonical = _canonical_repo(entry, tag) or repo
         releases.append(
             Release(
                 tag=tag,
@@ -99,14 +101,41 @@ def parse_releases(repo: str, data: object) -> list[Release]:
                 body=clean(entry.get("body"))[:_MAX_BODY].strip(),
                 published=_text(entry.get("published_at")),
                 prerelease=entry.get("prerelease") is True,
-                url=f"https://github.com/{repo}/releases/tag/{tag}",
-                assets=_assets(repo, entry.get("assets")),
+                url=f"https://github.com/{canonical}/releases/tag/{quote(tag)}",
+                assets=_assets(canonical, tag, entry.get("assets")),
             )
         )
     return releases
 
 
-def _assets(repo: str, data: object) -> tuple[ReleaseAsset, ...]:
+def _url_path(url: str, host: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or parts.netloc.lower() != host or parts.query or parts.fragment:
+        return ""
+    return unquote(parts.path)
+
+
+def _canonical_repo(entry: dict[str, object], tag: str) -> str | None:
+    """Use GitHub's release API and web URLs to identify a moved repository."""
+    api, web, release_id = entry.get("url"), entry.get("html_url"), entry.get("id")
+    if not isinstance(api, str) or not isinstance(web, str) or type(release_id) is not int:
+        return None
+    path = _url_path(api, "api.github.com")
+    match = re.fullmatch(rf"/repos/(?P<repo>{_REPO_RE.pattern})/releases/{release_id}", path)
+    if match is None:
+        return None
+    repo = match.group("repo")
+    if parse_repo(repo) != repo:
+        return None
+    if not _repo_path_matches(_url_path(web, "github.com"), repo, f"releases/tag/{tag}"):
+        return None
+    return repo
+
+
+def _assets(repo: str, tag: str, data: object) -> tuple[ReleaseAsset, ...]:
     """The files worth installing. Only downloads of the repository itself are accepted."""
     if not isinstance(data, list):
         return ()
@@ -123,8 +152,11 @@ def _assets(repo: str, data: object) -> tuple[ReleaseAsset, ...]:
         digest = entry.get("digest")
         if (
             isinstance(url, str)
-            and url.lower().startswith(f"https://github.com/{repo}/releases/download/".lower())
-            and isinstance(size, int)
+            and _repo_path_matches(
+                _url_path(url, "github.com"), repo, f"releases/download/{tag}/{name}"
+            )
+            and type(size) is int
+            and size >= 0
             and entry.get("state", "uploaded") == "uploaded"
             and _ASSET_NAME_RE.fullmatch(name)
             and usable(name)
@@ -132,6 +164,11 @@ def _assets(repo: str, data: object) -> tuple[ReleaseAsset, ...]:
             sha256 = isinstance(digest, str) and _SHA256_RE.fullmatch(digest) is not None
             assets.append(ReleaseAsset(name, url, size, cast(str, digest) if sha256 else ""))
     return tuple(assets)
+
+
+def _repo_path_matches(path: str, repo: str, suffix: str) -> bool:
+    prefix = f"/{repo}/"
+    return path[: len(prefix)].lower() == prefix.lower() and path[len(prefix) :] == suffix
 
 
 def clean(value: object) -> str:
@@ -216,13 +253,21 @@ def comparable(
     moving tags such as "nightly" when the repository has versioned releases too.
     """
     pool = [r for r in releases if prereleases or not r.prerelease]
-    keyed = [(key, r) for r in pool if (key := version_key(r.tag)) is not None]
-    if not keyed or (base is not None and version_key(base) is None):
-        return pool  # no versions to order by: keep GitHub's publication order
+    if base is not None and version_key(base) is None:
+        return pool  # a moving tag is compared by publication order
+    series = {_series(r.tag, repo) for r in releases if version_key(r.tag) is not None}
     wanted = _series(base, repo) if base is not None else ""
-    same = [(k, r) for k, r in keyed if _series(r.tag, repo) == wanted]
+    if not series:
+        return [] if wanted else pool
+    if not wanted and wanted not in series and len(series) == 1:
+        wanted = next(iter(series))
+    same = [
+        (key, r)
+        for r in pool
+        if _series(r.tag, repo) == wanted and (key := version_key(r.tag)) is not None
+    ]
     # Stable sort: releases with an equal version stay in publication order.
-    return [r for _, r in sorted(same or keyed, key=lambda kr: kr[0], reverse=True)]
+    return [r for _, r in sorted(same, key=lambda kr: kr[0], reverse=True)]
 
 
 def newer_than(releases: Sequence[Release], base: str) -> list[Release]:

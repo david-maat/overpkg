@@ -6,7 +6,9 @@ Two kinds of ELF files name their project: AppImages carry update information in
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,20 @@ _GO_INLINE_STRINGS = 2  # flag bit: go >= 1.18 stores the strings right after th
 _GO_PSEUDO_VERSION_RE = re.compile(r"\d{14}-[0-9a-f]{12}")
 _GO_LDFLAGS_VERSION_RE = re.compile(r"-X[ =]['\"]?\S*?version=v?(\d[^\s'\"]*)", re.IGNORECASE)
 _FILE_VERSION_RE = re.compile(r"[-_ ]v?(\d+(?:\.\d+)+)")
+
+
+def file_identity(info: os.stat_result) -> str:
+    """Identify a particular revision of a local file, without reading its contents."""
+    return f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}"
+
+
+def ordinary_executable(info: os.stat_result) -> bool:
+    mode = info.st_mode
+    return (
+        stat.S_ISREG(mode)
+        and bool(mode & 0o111)
+        and not mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+    )
 
 
 @dataclass(frozen=True, slots=True)

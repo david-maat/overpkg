@@ -25,7 +25,7 @@ from overpkg.core.models import (
     WatchedRepo,
 )
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _STEP_KEYS: frozenset[str] = frozenset(
     {"manager", "op", "name", "version", "scope", "needs_root", "reversible"}
@@ -171,6 +171,10 @@ def _to_v8(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE watched_repos SET auto = 1 WHERE manager IS NOT NULL OR path IS NOT NULL")
 
 
+def _to_v9(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE watched_repos ADD COLUMN file_id TEXT")
+
+
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _to_v1,
     _to_v2,
@@ -180,6 +184,7 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _to_v6,
     _to_v7,
     _to_v8,
+    _to_v9,
 )
 
 
@@ -510,7 +515,7 @@ def journal_list(conn: sqlite3.Connection, limit: int = 50) -> list[JournalEntry
 # --- GitHub release watch list ---------------------------------------------------------
 
 type _WatchRow = tuple[
-    str, str, str | None, str | None, str | None, str | None, str | None, int, int, int
+    str, str, str | None, str | None, str | None, str | None, str | None, int, int, int, str | None
 ]
 
 
@@ -518,8 +523,8 @@ def watch_put(conn: sqlite3.Connection, watch: WatchedRepo) -> None:
     """Add `watch`, replacing an existing entry for the same repository."""
     conn.execute(
         "INSERT OR REPLACE INTO watched_repos("
-        "repo, name, version, seen, manager, package, path, prereleases, auto, ignored) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "repo, name, version, seen, manager, package, path, prereleases, auto, ignored, file_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             watch.repo,
             watch.name,
@@ -531,6 +536,7 @@ def watch_put(conn: sqlite3.Connection, watch: WatchedRepo) -> None:
             int(watch.prereleases),
             int(watch.auto),
             int(watch.ignored),
+            watch.file_id,
         ),
     )
     conn.commit()
@@ -542,7 +548,8 @@ def watch_list(conn: sqlite3.Connection) -> list[WatchedRepo]:
         list[_WatchRow],
         conn.execute(
             "SELECT repo, name, version, seen, manager, package, path, prereleases, "
-            "auto, ignored FROM watched_repos ORDER BY name COLLATE NOCASE, repo COLLATE NOCASE"
+            "auto, ignored, file_id FROM watched_repos "
+            "ORDER BY name COLLATE NOCASE, repo COLLATE NOCASE"
         ).fetchall(),
     )
     return [
@@ -557,8 +564,9 @@ def watch_list(conn: sqlite3.Connection) -> list[WatchedRepo]:
             bool(pre),
             bool(auto),
             bool(ignored),
+            file_id,
         )
-        for repo, name, version, seen, manager, package, path, pre, auto, ignored in rows
+        for repo, name, version, seen, manager, package, path, pre, auto, ignored, file_id in rows
     ]
 
 

@@ -179,6 +179,7 @@ async def test_have_latest_remove_check_and_open() -> None:
         await settle(pilot)
         assert fake.called().count("set_release_version") == 1
         assert [arg for name, arg in fake.calls if name == "releases"][-1] is True
+        assert fake.called()[-2:] == ["inventory", "releases"]
 
 
 async def test_github_text_is_not_markup() -> None:
