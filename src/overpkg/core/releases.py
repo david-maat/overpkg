@@ -1,7 +1,8 @@
-"""The GitHub release watch list: detect, add, and compare with published releases.
+"""The GitHub release list: what is on it, and how it compares with published releases.
 
-Called through `overpkg.core.service.Service`. Fetched releases are cached so that every
-refresh of a frontend does not spend GitHub's limit of 60 anonymous requests an hour.
+Installed software that detection finds is on the list by itself; other repositories can be
+added by hand. Called through `overpkg.core.service.Service`. Fetched releases are cached so
+that every refresh of a frontend does not spend GitHub's limit of 60 anonymous requests an hour.
 """
 
 from __future__ import annotations
@@ -13,7 +14,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from overpkg.core import binaryinfo, github, store
+from overpkg.core import binaryinfo, github, release_update, store
+from overpkg.core.http import HttpError
 from overpkg.core.models import (
     AdapterFailure,
     DetectionReport,
@@ -22,11 +24,14 @@ from overpkg.core.models import (
     ReleaseCandidate,
     ReleaseReport,
     ReleaseStatus,
+    ReleaseUpdate,
     WatchedRepo,
 )
+from overpkg.core.release_update import CannotUpdate
 
 CACHE_TTL = timedelta(hours=1)
 _MAX_CONCURRENCY = 8
+_MAX_FAILURES = 3  # reported one by one; more are usually one problem (offline, rate limit)
 
 
 def parse_repo(text: str) -> str:
@@ -37,8 +42,22 @@ def parse_repo(text: str) -> str:
 
 
 def watched(store_path: Path | None) -> list[WatchedRepo]:
+    """What is on the list, without what the user ignores."""
+    return [w for w in _entries(store_path) if not w.ignored]
+
+
+def ignored(store_path: Path | None) -> list[WatchedRepo]:
+    return [w for w in _entries(store_path) if w.ignored]
+
+
+def _entries(store_path: Path | None) -> list[WatchedRepo]:
     with closing(store.connect(store_path)) as conn:
         return store.watch_list(conn)
+
+
+def _put(entry: WatchedRepo, store_path: Path | None) -> None:
+    with closing(store.connect(store_path)) as conn:
+        store.watch_put(conn, entry)
 
 
 def matches(watch: WatchedRepo, text: str) -> bool:
@@ -51,14 +70,48 @@ def _find(store_path: Path | None, repo: str) -> WatchedRepo:
     for watch in watched(store_path):
         if matches(watch, repo):
             return watch
-    raise ValueError(f"{repo} is not watched")
+    raise ValueError(f"{repo} is not on the release list")
 
 
-def unwatched(report: DetectionReport, store_path: Path | None) -> DetectionReport:
-    """`report` without the repositories that are already on the watch list."""
-    known = {w.repo.lower() for w in watched(store_path)}
+def sync(
+    report: DetectionReport, failures: Sequence[AdapterFailure], store_path: Path | None
+) -> None:
+    """Bring the list in line with what is installed.
+
+    Adds what was found, points entries at their installed copy and drops entries that
+    detection added once their software is gone. `failures` are those of the inventory: a
+    package of a manager that could not be read is not gone.
+    """
+    found = {c.repo.lower(): c for c in report.candidates}
+    unread = {f.manager for f in failures}
+    if report.failures:
+        unread.add("apt")  # the only part of detection that can fail
+    with closing(store.connect(store_path)) as conn:
+        for entry in store.watch_list(conn):
+            candidate = found.pop(entry.repo.lower(), None)
+            if candidate is not None:
+                linked = _link(entry, candidate)
+                if linked != entry:
+                    store.watch_put(conn, linked)
+            elif entry.auto and not entry.ignored and entry.manager not in unread:
+                store.watch_remove(conn, entry.repo)
+        for candidate in found.values():
+            entry = WatchedRepo(candidate.repo, candidate.name, auto=True)
+            store.watch_put(conn, _link(entry, candidate))
+
+
+def _link(entry: WatchedRepo, candidate: ReleaseCandidate) -> WatchedRepo:
+    """`entry` reading its version from `candidate`, the installed copy."""
+    link = (candidate.manager, candidate.package, candidate.path)
+    # A recorded version belongs to the copy it was recorded for.
+    same = not entry.linked or link == (entry.manager, entry.package, entry.path)
     return replace(
-        report, candidates=tuple(c for c in report.candidates if c.repo.lower() not in known)
+        entry,
+        name=candidate.name,
+        version=candidate.version or (entry.version if same else None),
+        manager=candidate.manager,
+        package=candidate.package,
+        path=candidate.path,
     )
 
 
@@ -68,28 +121,48 @@ def unwatched(report: DetectionReport, store_path: Path | None) -> DetectionRepo
 async def check(
     packages: Sequence[Installed], store_path: Path | None, *, refresh: bool = False
 ) -> ReleaseReport:
-    """Compare every watched repository with its releases. `refresh` skips the cache.
+    """Compare every repository on the list with its releases. `refresh` skips the cache.
 
     A repository that cannot be fetched is reported as a failure and keeps the status from
-    the last successful fetch, if there was one.
+    the last successful fetch, if there was one. Detected software whose repository has no
+    releases is left out: there is nothing to follow.
     """
     limit = asyncio.Semaphore(_MAX_CONCURRENCY)
 
-    async def one(watch: WatchedRepo) -> tuple[ReleaseStatus, AdapterFailure | None]:
+    async def one(watch: WatchedRepo) -> tuple[ReleaseStatus | None, AdapterFailure | None]:
         async with limit:
-            checked, releases, failure = await _releases(watch.repo, store_path, refresh)
-            live = await asyncio.to_thread(_live_version, watch, packages)
-        return _compare(watch, live, releases, checked), failure
+            checked, releases, failure = await _releases(
+                watch.repo, store_path, refresh, missing_ok=watch.auto
+            )
+            if watch.auto and not releases:
+                return None, failure
+            if watch.auto and watch.seen is None:  # first seen now: what exists is not new
+                watch = replace(watch, seen=_newest_tag(watch, releases))
+                _put(watch, store_path)
+            return await asyncio.to_thread(_status, watch, packages, releases, checked), failure
 
     results = await asyncio.gather(*(one(w) for w in watched(store_path)))
     return ReleaseReport(
-        tuple(status for status, _ in results),
-        tuple(failure for _, failure in results if failure is not None),
+        tuple(status for status, _ in results if status is not None),
+        _summarize([failure for _, failure in results if failure is not None]),
+        tuple(ignored(store_path)),
     )
 
 
+def _summarize(failures: list[AdapterFailure]) -> tuple[AdapterFailure, ...]:
+    if len(failures) <= _MAX_FAILURES:
+        return tuple(failures)
+    text = f"{len(failures)} repositories could not be checked, first {failures[0].error}"
+    return (AdapterFailure("github", text),)
+
+
+def _newest_tag(watch: WatchedRepo, releases: list[Release]) -> str | None:
+    pool = github.comparable(watch.repo, releases, None, prereleases=watch.prereleases)
+    return pool[0].tag if pool else None
+
+
 async def _releases(
-    repo: str, store_path: Path | None, refresh: bool
+    repo: str, store_path: Path | None, refresh: bool, *, missing_ok: bool = False
 ) -> tuple[datetime | None, list[Release], AdapterFailure | None]:
     now = datetime.now(UTC)
     with closing(store.connect(store_path)) as conn:
@@ -99,8 +172,10 @@ async def _releases(
     try:
         releases = await github.fetch_releases(repo)
     except Exception as exc:
-        failure = AdapterFailure("github", str(exc) or type(exc).__name__)
-        return (cached[0], cached[1], failure) if cached is not None else (None, [], failure)
+        if not (missing_ok and isinstance(exc, HttpError) and exc.status == 404):
+            failure = AdapterFailure("github", str(exc) or type(exc).__name__)
+            return (cached[0], cached[1], failure) if cached is not None else (None, [], failure)
+        releases = []
     with closing(store.connect(store_path)) as conn:
         store.release_cache_put(conn, repo, releases, now)
     return now, releases, None
@@ -109,14 +184,32 @@ async def _releases(
 def _live_version(watch: WatchedRepo, packages: Sequence[Installed]) -> str | None:
     """The version the watched package or file has right now, or None."""
     if watch.manager is not None:
-        for pkg in packages:
-            if pkg.manager == watch.manager and pkg.name == watch.package:
-                return pkg.version or None
-    elif watch.path is not None:
+        found = [p for p in packages if (p.manager, p.name) == (watch.manager, watch.package)]
+        # mise keeps old versions installed; prefer the one that is in use.
+        found.sort(key=lambda p: (not p.explicit, not p.binaries))
+        return found[0].version or None if found else None
+    if watch.path is not None:
         origin = binaryinfo.inspect(watch.path)
         if origin is not None and origin.repo.lower() == watch.repo.lower():
             return origin.version or None
     return None
+
+
+def _status(
+    watch: WatchedRepo,
+    packages: Sequence[Installed],
+    releases: list[Release],
+    checked: datetime | None,
+) -> ReleaseStatus:
+    """The comparison, plus how to update when there is something to update to."""
+    status = _compare(watch, _live_version(watch, packages), releases, checked)
+    if status.latest is None or not (status.new or status.installed is None):
+        return status
+    try:
+        update = release_update.plan(watch, status.installed, status.latest, packages)
+    except CannotUpdate as exc:
+        return replace(status, blocked=str(exc))
+    return replace(status, update=update)
 
 
 def _compare(
@@ -152,41 +245,43 @@ async def watch(
 ) -> ReleaseStatus:
     """Add `repo` (or update its entry) after checking that GitHub knows it.
 
-    An explicit `version` is recorded as is; otherwise the version comes from `candidate`,
-    the installed copy found by detection. With neither, the newest release becomes the
-    starting point and only releases after it count as new.
+    `candidate` is the installed copy found by detection. Its version wins over `version`,
+    which is for copies that do not tell. With neither, the newest release becomes the
+    starting point and only releases after it count as new. An ignored entry comes back.
     """
     repo = parse_repo(repo)
     checked, releases, failure = await _releases(repo, store_path, refresh=True)
     if failure is not None:
         raise ValueError(failure.error)
     entry = WatchedRepo(repo, repo.rpartition("/")[2], prereleases=prereleases)
-    if candidate is not None:
-        entry = replace(entry, name=candidate.name, version=candidate.version or None)
-        if version is None:  # an explicit version must not be overruled by the live one
-            entry = replace(
-                entry,
-                manager=candidate.manager,
-                package=candidate.package,
-                path=candidate.path,
-            )
+    previous = next((w for w in _entries(store_path) if w.repo.lower() == repo.lower()), None)
+    if previous is not None:  # changing an entry must not forget what is known about it
+        entry = replace(previous, prereleases=prereleases, ignored=False)
     if version is not None:
         entry = replace(entry, version=_checked_version(version))
-    previous = next((w for w in watched(store_path) if w.repo.lower() == repo.lower()), None)
-    if previous is not None:  # changing an entry must not forget what is known about it
-        entry = replace(entry, version=entry.version or previous.version, seen=previous.seen)
+    if candidate is not None:
+        entry = _link(entry, candidate)
     if entry.seen is None:
-        pool = github.comparable(repo, releases, None, prereleases=prereleases)
-        entry = replace(entry, seen=pool[0].tag if pool else None)
-    with closing(store.connect(store_path)) as conn:
-        store.watch_put(conn, entry)
-    return _compare(entry, _live_version(entry, packages), releases, checked)
+        entry = replace(entry, seen=_newest_tag(entry, releases))
+    _put(entry, store_path)
+    return await asyncio.to_thread(_status, entry, packages, releases, checked)
 
 
 def unwatch(repo: str, store_path: Path | None) -> None:
+    """Take a repository off the list. One that detection finds is ignored from now on, since
+    it would come back at the next check otherwise."""
     entry = _find(store_path, repo)
+    if entry.linked:
+        _put(replace(entry, ignored=True), store_path)
+        return
     with closing(store.connect(store_path)) as conn:
         store.watch_remove(conn, entry.repo)
+
+
+def updated(update: ReleaseUpdate, store_path: Path | None) -> None:
+    """Record what `update` installed."""
+    entry = _find(store_path, update.repo)
+    _put(replace(entry, version=update.tag, path=update.target or entry.path), store_path)
 
 
 async def set_version(
@@ -205,9 +300,8 @@ async def set_version(
             raise ValueError(failure.error if failure else f"{entry.repo}: no releases found")
         version = latest.tag
     entry = replace(entry, version=_checked_version(version))
-    with closing(store.connect(store_path)) as conn:
-        store.watch_put(conn, entry)
-    return _compare(entry, None, releases, checked)
+    _put(entry, store_path)
+    return await asyncio.to_thread(_status, entry, packages, releases, checked)
 
 
 def _checked_version(version: str) -> str:

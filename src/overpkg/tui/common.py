@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import Any
 
 from textual.app import App, ComposeResult, SuspendNotSupported
@@ -195,15 +196,19 @@ async def sudo_keepalive(
             await task
 
 
-def root_gate(app: App[Any], needed: bool) -> bool:
+def root_gate(app: App[Any], needed: bool, *, helper: bool = True) -> bool:
     """Run the app's root gate (default `sudo_gate`) when `needed`. True means go ahead.
+
+    `helper` is False for root commands that do not run overpkg's own code as root, which
+    therefore do not need a trusted install.
 
     Apps and tests override it by setting an attribute `root_gate: Callable[[App], bool]`.
     Any exception raised by the gate is reported via `app.notify` and treated as False.
     """
     if not needed:
         return True
-    gate = getattr(app, "root_gate", sudo_gate)
+    default = sudo_gate if helper else partial(sudo_gate, verify=lambda _python: None)
+    gate = getattr(app, "root_gate", default)
     try:
         return bool(gate(app))
     except Exception as exc:

@@ -46,6 +46,26 @@ def inspect(path: Path) -> Origin | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class Program:
+    """What kind of executable a file is. `machine` is None for a script or anything else."""
+
+    machine: int | None
+    appimage: bool = False
+    script: bool = False
+
+
+def program(path: Path) -> Program:
+    """Read the first bytes of `path`. Raises OSError when it is unreadable."""
+    with path.open("rb") as f:
+        head = f.read(20)
+    if head[:2] == b"#!":
+        return Program(None, script=True)
+    if len(head) < 20 or head[:4] != b"\x7fELF" or head[5] != 1:
+        return Program(None)
+    return Program(int.from_bytes(head[18:20], "little"), appimage=head[8:10] == b"AI")
+
+
 def _elf_sections(f: BinaryIO, wanted: frozenset[bytes]) -> dict[bytes, bytes]:
     """Contents of the `wanted` sections of a little-endian ELF file ({} for other files)."""
     ident = f.read(16)
@@ -91,6 +111,12 @@ def _read(f: BinaryIO, size: int) -> bytes:
     return data
 
 
+def file_version(filename: str) -> str:
+    """The version in a file name such as "App-1.2.3-x86_64.AppImage", or ""."""
+    match = _FILE_VERSION_RE.search(filename)
+    return match.group(1) if match else ""
+
+
 def _from_appimage(info: bytes, filename: str) -> Origin | None:
     """Parse e.g. `gh-releases-zsync|owner|repo|latest|App-*x86_64.AppImage.zsync`."""
     parts = info.split(b"\0", 1)[0].decode("utf-8", "replace").strip().split("|")
@@ -99,8 +125,7 @@ def _from_appimage(info: bytes, filename: str) -> Origin | None:
     repo = parse_repo(f"{parts[1]}/{parts[2]}")
     if repo is None:
         return None
-    match = _FILE_VERSION_RE.search(filename)
-    return Origin(repo, match.group(1) if match else "", "AppImage update information")
+    return Origin(repo, file_version(filename), "AppImage update information")
 
 
 def _from_go(data: bytes) -> Origin | None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from overpkg.core.models import Cap, Installed, Op, Scope, SimResult, Step, StepResult, Update
@@ -37,6 +38,32 @@ class RootExecutor(Protocol):
     """
 
     async def execute(self, steps: Sequence[Step]) -> list[StepResult]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class FileInstall:
+    """Put the file `source` in place of `old`, as `target` (usually the same path)."""
+
+    source: Path
+    sha256: str
+    old: Path
+    target: Path
+
+
+@runtime_checkable
+class RootInstaller(Protocol):
+    """Installs downloaded files as root, each call with its own password prompt.
+
+    `sha256` is checked by root on its own copy, so changing the download after it was
+    verified has no effect. `on_line` receives the output.
+    """
+
+    async def install_deb(
+        self, path: Path, sha256: str, on_line: Callable[[str], None]
+    ) -> CommandResult: ...
+    async def install_files(
+        self, files: Sequence[FileInstall], on_line: Callable[[str], None]
+    ) -> CommandResult: ...
 
 
 @runtime_checkable

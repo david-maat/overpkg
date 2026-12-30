@@ -1,8 +1,9 @@
-"""Releases tab: watched GitHub repositories, detected ones, and their changelogs."""
+"""Releases tab: installed software from GitHub, its changelogs, and updating it."""
 
 from __future__ import annotations
 
-from collections.abc import Coroutine
+import contextlib
+from collections.abc import Coroutine, Sequence
 from typing import Any
 
 from rich.markup import escape
@@ -14,14 +15,19 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.widgets import Button, DataTable, Input, Markdown, Static
 
-from overpkg.core.models import AdapterFailure, Inventory, ReleaseStatus
-from overpkg.views.plans import describe_error
+from overpkg.core.models import AdapterFailure, Inventory, ReleaseStatus, ReleaseUpdate
+from overpkg.tui.common import ReviewScreen, root_gate, sudo_keepalive
+from overpkg.views.plans import OperationGuard, describe_error
 from overpkg.views.releases import (
     ReleaseRow,
+    available_updates,
     changelog_markdown,
     is_web_url,
     overview_title,
     release_rows,
+    update_summary,
+    update_text,
+    update_title,
 )
 from overpkg.views.service import ServiceAPI
 
@@ -36,7 +42,7 @@ class Changelog(Markdown):
 
 
 class ReleasesPane(Vertical):
-    """Tab pane for watching GitHub repositories and reading what changed."""
+    """Tab pane for reading what changed in new releases and installing them."""
 
     DEFAULT_CSS = """
     ReleasesPane #releases-bar { height: auto; }
@@ -49,9 +55,10 @@ class ReleasesPane(Vertical):
     """
 
     BINDINGS = [  # noqa: RUF012
-        Binding("w", "watch", "Watch detected"),
+        Binding("u", "update", "Update"),
+        Binding("U", "update_all", "Update all"),
         Binding("i", "installed", "Have latest"),
-        Binding("d", "unwatch", "Stop watching"),
+        Binding("d", "remove", "Ignore/remove"),
         Binding("c", "check", "Check now"),
         Binding("o", "open", "Open on GitHub"),
     ]
@@ -63,9 +70,15 @@ class ReleasesPane(Vertical):
             super().__init__()
             self.failures = failures
 
-    def __init__(self, service: ServiceAPI, **kwargs: Any) -> None:
+    class Updated(Message):
+        """Posted after releases were installed: the installed packages may have changed."""
+
+    def __init__(
+        self, service: ServiceAPI, *, guard: OperationGuard | None = None, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
         self.service = service
+        self.operations = guard if guard is not None else OperationGuard()
         self._inventory: Inventory | None = None
         self._rows: dict[str, ReleaseRow] = {}
         self._shown: ReleaseRow | None = None
@@ -74,7 +87,7 @@ class ReleasesPane(Vertical):
         with Horizontal(id="releases-bar"):
             yield Input(placeholder="owner/name or GitHub URL", id="release-repo")
             yield Input(placeholder="Installed version (optional)", id="release-version")
-            yield Button("Watch", id="release-add", variant="primary")
+            yield Button("Add", id="release-add")
         yield DataTable(id="releases-table", cursor_type="row", zebra_stripes=True)
         yield Static("", id="release-title", markup=False)
         with VerticalScroll(id="release-notes"):
@@ -88,7 +101,7 @@ class ReleasesPane(Vertical):
     # --- loading ------------------------------------------------------------------------
 
     def load(self, inventory: Inventory, *, refresh: bool = False) -> None:
-        """Check watched repositories and look for unwatched ones, in the background."""
+        """Compare what is installed with its releases, in the background."""
         self._inventory = inventory
         self._load(inventory, refresh)
 
@@ -98,14 +111,13 @@ class ReleasesPane(Vertical):
         table.loading = True
         try:
             report = await self.service.releases(inventory, refresh=refresh)
-            detected = await self.service.detect_releases(inventory)
         except Exception as exc:
             self.notify(describe_error(exc), severity="error")
             return
         finally:
             table.loading = False
-        self._show_rows(release_rows(report, detected))
-        self.post_message(self.Failed((*report.failures, *detected.failures)))
+        self._show_rows(release_rows(report))
+        self.post_message(self.Failed(report.failures))
 
     def _show_rows(self, rows: list[ReleaseRow]) -> None:
         table = self.query_one("#releases-table", DataTable)
@@ -138,14 +150,17 @@ class ReleasesPane(Vertical):
         """Show the changelog overview of `row` under the table."""
         self._shown = row
         if row is None:
-            title = "Nothing is watched and nothing from GitHub releases was detected."
+            title = "No installed software from GitHub releases was found."
             text = ""
-        elif row.release is None:
-            title = f"{row.repo}: {row.source}"
-            text = "Press `w` to watch this repository for new releases."
-        else:
+        elif row.release is not None:
             title = f"{row.repo}: {overview_title(row.release)}"
+            if row.update is not None:
+                title += f". Press u to update to {row.latest}."
+            elif row.blocked:
+                title += f". Cannot update: {row.blocked}."
             text = changelog_markdown(row.release)
+        else:
+            return  # ignored repositories are not listed
         self.query_one("#release-title", Static).update(title)
         self.query_one(Changelog).update(text)
         self.query_one("#release-notes", VerticalScroll).scroll_home(animate=False)
@@ -165,33 +180,76 @@ class ReleasesPane(Vertical):
             clear=True,
         )
 
-    def action_watch(self) -> None:
+    def action_update(self) -> None:
         row = self._shown
-        if row is None or row.watched:
-            self.notify("Select a detected repository first")
+        if row is None:
+            self.notify("Select a repository first")
+        elif row.update is not None:
+            self._start_update([row.update])
+        else:
+            self.notify(escape(row.blocked or f"{row.name} is up to date"))
+
+    def action_update_all(self) -> None:
+        updates = available_updates(list(self._rows.values()))
+        if updates:
+            self._start_update(updates)
+        else:
+            self.notify("There is nothing to update")
+
+    def _start_update(self, updates: Sequence[ReleaseUpdate]) -> None:
+        token = self.operations.acquire("release update")
+        if token is None:
+            self.notify(self.operations.reason, severity="warning")
             return
-        self._edit(self.service.watch_release(row.repo, inventory=self._inventory))
+        self._update(updates, token)
+
+    @work(group="release-update")
+    async def _update(self, updates: Sequence[ReleaseUpdate], token: int) -> None:
+        """Review, authenticate and install, then reload what changed."""
+        title = self.query_one("#release-title", Static)
+        try:
+            review = ReviewScreen(update_title(updates), update_text(updates))
+            if not await self.app.push_screen_wait(review):
+                return
+            needs_root = any(u.needs_root for u in updates)
+            if not root_gate(self.app, needs_root, helper=False):
+                self.notify("Root authentication failed; nothing was changed", severity="warning")
+                return
+            title.update(f"{update_title(updates)}…")
+            async with sudo_keepalive() if needs_root else contextlib.nullcontext():
+                results = await self.service.update_releases(updates)
+            ok = all(r.ok for r in results)
+            self.notify(escape(update_summary(results)), severity="information" if ok else "error")
+            self.post_message(self.Updated())
+        except Exception as exc:
+            self.notify(escape(describe_error(exc)), severity="error")
+        finally:
+            self.operations.release(token)
+
+    def show_progress(self, line: str) -> None:
+        self.query_one("#release-title", Static).update(line)
 
     def action_installed(self) -> None:
         row = self._shown
-        if row is None or not row.watched:
-            self.notify("Select a watched repository first")
+        if row is None:
+            self.notify("Select a repository first")
         elif not row.editable:
             self.notify(f"overpkg reads the installed version from {row.source}")
         else:
             self._edit(self.service.set_release_version(row.repo, inventory=self._inventory))
 
-    def action_unwatch(self) -> None:
+    def action_remove(self) -> None:
         row = self._shown
-        if row is None or not row.watched:
-            self.notify("Select a watched repository first")
+        if row is None:
+            self.notify("Select a repository first")
             return
         try:
             self.service.unwatch_release(row.repo)
         except Exception as exc:
             self.notify(describe_error(exc), severity="error")
             return
-        self.notify(f"Stopped watching {row.repo}")
+        verb = "Ignoring" if row.detected else "Removed"
+        self.notify(f"{verb} {row.repo}. Add it again to undo.")
         self._reload()
 
     def action_check(self) -> None:
@@ -207,7 +265,7 @@ class ReleasesPane(Vertical):
 
     @work(group="release-edit")
     async def _edit(self, call: Coroutine[Any, Any, ReleaseStatus], *, clear: bool = False) -> None:
-        """Run a change to the watch list, report the outcome and reload."""
+        """Run a change to the release list, report the outcome and reload."""
         try:
             status = await call
         except Exception as exc:

@@ -184,3 +184,33 @@ async def test_connection_errors_have_no_status(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(HttpError, match="offline") as info:
         await http.get_text("https://example.invalid/")
     assert info.value.status is None
+
+
+def test_parse_releases_keeps_installable_assets() -> None:
+    base = "https://github.com/O/R/releases/download/v1/"
+    digest = "sha256:" + "a" * 64
+
+    def asset(name: str, **more: object) -> dict[str, object]:
+        return {"name": name, "browser_download_url": base + name, "size": 3, **more}
+
+    data = [
+        {
+            "tag_name": "v1",
+            "assets": [
+                asset("tool-linux-amd64", digest=digest),
+                asset("tool.deb", digest="md5:1"),
+                asset("tool-windows.zip"),
+                asset("tool-linux-amd64.sha256"),
+                asset("uploading-linux", state="starter"),
+                asset("../evil"),
+                asset("elsewhere-linux", browser_download_url="https://example.com/x"),
+                asset("no-size-linux", size=None),
+                "junk",
+            ],
+        }
+    ]
+    [release] = github.parse_releases("o/r", data)
+    assert [(a.name, a.digest, a.size) for a in release.assets] == [
+        ("tool-linux-amd64", digest, 3),
+        ("tool.deb", "", 3),
+    ]

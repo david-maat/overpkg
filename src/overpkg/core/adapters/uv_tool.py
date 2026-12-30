@@ -7,9 +7,10 @@ Lists installed tools via `uv tool list --show-paths` and checks updates via
 from __future__ import annotations
 
 import re
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 from overpkg.core.adapter import Runner
 from overpkg.core.adapters import CommandAdapter, _steps
@@ -182,6 +183,18 @@ def _argv(step: Step) -> list[str]:
             return ["uv", "tool", "upgrade", name]
         case "remove":
             return ["uv", "tool", "uninstall", name]
+
+
+def receipt(pkg: Installed) -> dict[str, Any]:
+    """The [tool] table uv keeps at the root of each tool environment, {} if unreadable."""
+    for binary in pkg.binaries:
+        try:
+            path = binary.resolve().parent.parent / "uv-receipt.toml"
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        return cast(dict[str, Any], data.get("tool", {}))
+    return {}
 
 
 class UvToolAdapter(CommandAdapter):

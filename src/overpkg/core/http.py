@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from overpkg import __version__
@@ -48,3 +51,57 @@ async def get_json(
     url: str, *, socket_timeout: float = 10.0, headers: Mapping[str, str] | None = None
 ) -> Any:
     return json.loads(await get_text(url, socket_timeout=socket_timeout, headers=headers))
+
+
+# --- files -------------------------------------------------------------------------------
+
+_CHUNK = 256 * 1024
+
+type Progress = Callable[[int], None]  # bytes received so far, called from a worker thread
+
+
+async def download(
+    url: str,
+    dest: Path,
+    *,
+    size: int,
+    progress: Progress | None = None,
+    socket_timeout: float = 30.0,
+) -> str:
+    """Fetch exactly `size` bytes from an https URL into `dest`; returns their SHA-256."""
+    stop = threading.Event()
+    try:
+        return await asyncio.to_thread(_download, url, dest, size, progress, socket_timeout, stop)
+    finally:
+        stop.set()  # a cancelled await does not stop its thread
+
+
+def _download(
+    url: str,
+    dest: Path,
+    size: int,
+    progress: Progress | None,
+    timeout: float,
+    stop: threading.Event,
+) -> str:
+    digest = hashlib.sha256()
+    received = 0
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("xb") as out:
+            if not resp.url.startswith("https://"):
+                raise HttpError(f"GET {url}: redirected to an insecure address")
+            while chunk := resp.read(_CHUNK):
+                received += len(chunk)
+                if stop.is_set() or received > size:
+                    break
+                out.write(chunk)
+                digest.update(chunk)
+                if progress is not None:
+                    progress(received)
+    except OSError as exc:
+        status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        raise HttpError(f"GET {url}: {exc}", status=status) from exc
+    if received != size:
+        raise HttpError(f"GET {url}: received {received} bytes instead of {size}")
+    return digest.hexdigest()

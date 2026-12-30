@@ -7,6 +7,7 @@ import pytest
 pytest.importorskip("PySide6.QtWidgets")
 
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices
@@ -15,7 +16,7 @@ from overpkg.core.models import AdapterFailure, ReleaseReport
 from overpkg.gui.pages.releases import ReleasesPage, WatchDialog, WatchRequest
 from overpkg.gui.window import MainWindow
 from overpkg.gui.worker import AsyncRunner
-from tests.fakes import FakeService, release_status, sample_inventory
+from tests.fakes import FakeService, release_status, release_update, sample_inventory
 
 
 @pytest.fixture
@@ -52,31 +53,36 @@ def idle(qtbot, page: ReleasesPage) -> None:
 
 def test_load_selects_the_first_and_shows_its_changelog(make_page) -> None:
     page, _ = make_page()
-    assert repos(page) == ["cli/cli", "sharkdp/fd", "junegunn/fzf"]
-    assert page.count_label.text() == "2 watched · 1 with new releases · 1 detected"
+    assert repos(page) == ["cli/cli", "junegunn/fzf", "sharkdp/fd"]
+    assert page.count_label.text() == "3 repositories · 2 with new releases · 1 ignored"
     assert page.hero.title.text() == "cli"
     assert page.hero.subtitle.text() == "2 new releases since 2.80.0"
     text = page.changelog.toPlainText()
     assert text.index("v2.82.0") < text.index("Notes for v2.82.0") < text.index("v2.81.0")
-    assert page.version_button.isVisible() and page.unwatch_button.isVisible()
-    assert not page.watch_button.isVisible()
+    assert page.version_button.isVisible() and page.remove_button.isVisible()
+    assert not page.restore_button.isVisible()
 
 
 def test_actions_match_the_kind_of_row(make_page) -> None:
     page, _ = make_page()
+    assert page.update_button.text() == "Update to v2.82.0" and page.update_button.isVisible()
+    assert page.remove_button.text() == "Remove"
+    assert not page.update_all_button.isVisible()  # there is only one
     select(page, "sharkdp/fd")  # its version is read from apt
-    assert not page.version_button.isVisible()
+    assert not page.version_button.isVisible() and not page.update_button.isVisible()
+    assert page.remove_button.text() == "Ignore"
     assert page.kv_source.value.text() == "apt"
     select(page, "junegunn/fzf")
-    assert page.watch_button.isVisible()
-    assert not page.unwatch_button.isVisible() and not page.changelog.isVisible()
+    assert not page.update_button.isVisible()
+    assert "no program for this system" in page.blocked_label.text()
+    assert page.blocked_label.isVisible()
 
 
 def test_filters(make_page) -> None:
     page, _ = make_page()
-    page.status_combo.setCurrentIndex(page.status_combo.findData("detected"))
-    assert repos(page) == ["junegunn/fzf"]
-    assert page.hero.title.text() == "fzf"
+    page.status_combo.setCurrentIndex(page.status_combo.findData("ok"))
+    assert repos(page) == ["sharkdp/fd"]
+    assert page.hero.title.text() == "fd"
     page.status_combo.setCurrentIndex(0)
     page.search_field.edit.setText("shark")
     assert repos(page) == ["sharkdp/fd"]
@@ -84,14 +90,80 @@ def test_filters(make_page) -> None:
     assert page.hero.title.text() == "No repository selected"
 
 
-def test_watch_detected(qtbot, make_page) -> None:
+def test_ignored_can_be_brought_back(qtbot, make_page) -> None:
     page, fake = make_page()
-    select(page, "junegunn/fzf")
-    page.watch_button.click()
+    page.status_combo.setCurrentIndex(page.status_combo.findData("ignored"))
+    assert repos(page) == ["sharkdp/bat"]
+    assert not page.remove_button.isVisible() and not page.changelog.isVisible()
+    page.restore_button.click()
     idle(qtbot, page)
-    assert ("watch_release", ("junegunn/fzf", None, False)) in fake.calls
-    assert page.hero.title.text() == "fzf"
-    assert page.unwatch_button.isVisible()
+    assert ("watch_release", ("sharkdp/bat", None, False)) in fake.calls
+    page.status_combo.setCurrentIndex(0)
+    assert "sharkdp/bat" in repos(page)
+
+
+def test_update_all_covers_every_known_update(make_page) -> None:
+    fake = FakeService()
+    first = fake.releases_result.statuses[1]
+    second = release_status("o/r", "1", ["v2", "v1"], 1)
+    second = replace(second, update=release_update(second))
+    fake.releases_result = ReleaseReport((first, second))
+    page, _ = make_page(fake)
+    asked: list[list[str]] = []
+    page.update_requested.connect(lambda updates: asked.append([u.repo for u in updates]))
+    assert page.update_all_button.text() == "Update all (2)"
+    page.update_all_button.click()
+    page.set_busy(True, "Wait")
+    page.update_button.click()
+    page.set_busy(False, "")
+    page.update_button.click()
+    assert asked == [["cli/cli", "o/r"], ["cli/cli"]]
+
+
+@pytest.fixture
+def window(qtbot) -> Iterator[Callable[[FakeService], MainWindow]]:
+    windows: list[MainWindow] = []
+
+    def build(fake: FakeService) -> MainWindow:
+        def factory(sink) -> FakeService:
+            fake.on_event = sink
+            return fake
+
+        window = MainWindow(factory)
+        qtbot.addWidget(window)
+        windows.append(window)
+        qtbot.waitUntil(lambda: window.releases_page.model.rowCount() > 0, timeout=3000)
+        qtbot.waitUntil(lambda: window.pages.isEnabled(), timeout=3000)
+        window.show_page("releases")
+        return window
+
+    yield build
+    for w in windows:
+        w.close()
+
+
+@pytest.mark.parametrize("error", ["", "offline"])
+def test_update_from_the_window(qtbot, window, error: str) -> None:
+    fake = FakeService(fail_update=error)
+    w = window(fake)
+    reviews: list[tuple[str, str]] = []
+
+    def confirm(_parent, title: str, body: str, _can: bool) -> bool:
+        reviews.append((title, body))
+        return len(reviews) > 1
+
+    w.confirm = confirm
+    w.releases_page.update_button.click()
+    assert reviews[0][0] == "Update cli to v2.82.0" and "replace the old one" in reviews[0][1]
+    assert "update_releases" not in fake.called() and not w.operations.busy
+    w.releases_page.update_button.click()
+    qtbot.waitUntil(lambda: not w.operations.busy and fake.called().count("inventory") == 2)
+    assert ("update_releases", ["cli/cli"]) in fake.calls
+    assert w.progress is not None and "update cli to v2.82.0" in w.progress.text
+    expected = f"Could not update cli: {error}" if error else "Updated cli to v2.82.0"
+    assert expected in w.progress.text
+    qtbot.waitUntil(lambda: not w.runner.busy, timeout=3000)
+    assert expected in w.statusBar().currentMessage()
 
 
 def test_add_repository(qtbot, make_page) -> None:
@@ -117,7 +189,7 @@ def test_failed_add_is_reported_and_unlocks(qtbot, make_page) -> None:
     assert page.panel.isEnabled() and page.add_button.isEnabled()
 
 
-def test_set_version_and_unwatch(qtbot, make_page) -> None:
+def test_set_version_and_remove(qtbot, make_page) -> None:
     page, fake = make_page()
     counts: list[int] = []
     page.counted.connect(counts.append)
@@ -125,8 +197,8 @@ def test_set_version_and_unwatch(qtbot, make_page) -> None:
     page.version_button.click()
     idle(qtbot, page)
     assert ("set_release_version", ("cli/cli", "v2.82.0")) in fake.calls
-    assert counts == [0]
-    page.unwatch_button.click()
+    assert counts == [1]
+    page.remove_button.click()
     idle(qtbot, page)
     assert "cli/cli" not in repos(page)
 

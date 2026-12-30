@@ -8,8 +8,9 @@ from collections.abc import Sequence
 from typing import cast
 
 from overpkg.core import http
+from overpkg.core.assets import usable
 from overpkg.core.http import HttpError
-from overpkg.core.models import Release
+from overpkg.core.models import Release, ReleaseAsset
 
 API = "https://api.github.com"
 PAGE_SIZE = 50
@@ -23,6 +24,8 @@ _URL_RE = re.compile(
 # Not repositories: github.com/<these>/... are pages of the site itself.
 _RESERVED_OWNERS = frozenset({"orgs", "sponsors", "topics", "marketplace", "features", "apps"})
 
+_ASSET_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+~@()-]{0,199}")
+_SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
@@ -97,9 +100,38 @@ def parse_releases(repo: str, data: object) -> list[Release]:
                 published=_text(entry.get("published_at")),
                 prerelease=entry.get("prerelease") is True,
                 url=f"https://github.com/{repo}/releases/tag/{tag}",
+                assets=_assets(repo, entry.get("assets")),
             )
         )
     return releases
+
+
+def _assets(repo: str, data: object) -> tuple[ReleaseAsset, ...]:
+    """The files worth installing. Only downloads of the repository itself are accepted."""
+    if not isinstance(data, list):
+        return ()
+    assets: list[ReleaseAsset] = []
+    for item in cast(list[object], data):
+        if not isinstance(item, dict):
+            continue
+        entry = cast(dict[str, object], item)
+        name, url, size = (
+            _text(entry.get("name")),
+            entry.get("browser_download_url"),
+            entry.get("size"),
+        )
+        digest = entry.get("digest")
+        if (
+            isinstance(url, str)
+            and url.lower().startswith(f"https://github.com/{repo}/releases/download/".lower())
+            and isinstance(size, int)
+            and entry.get("state", "uploaded") == "uploaded"
+            and _ASSET_NAME_RE.fullmatch(name)
+            and usable(name)
+        ):
+            sha256 = isinstance(digest, str) and _SHA256_RE.fullmatch(digest) is not None
+            assets.append(ReleaseAsset(name, url, size, cast(str, digest) if sha256 else ""))
+    return tuple(assets)
 
 
 def clean(value: object) -> str:

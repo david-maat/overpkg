@@ -48,7 +48,7 @@ def register(app: typer.Typer) -> None:
             typer.echo("error: --json needs --yes (or --dry-run)", err=True)
             raise typer.Exit(2)
 
-        svc = Service(on_event=_make_printer(as_json))
+        svc = Service(on_event=make_printer(as_json))
         _narrow_manager(svc, manager)
 
         outdated = asyncio.run(svc.outdated())
@@ -102,7 +102,7 @@ def register(app: typer.Typer) -> None:
             raise typer.Exit(1)
 
 
-def _make_printer(as_json: bool) -> EventSink:
+def make_printer(as_json: bool) -> EventSink:
     """Return an event sink that echoes step progress to stderr, or a no-op for JSON mode."""
     if as_json:
         return null_sink

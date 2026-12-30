@@ -1,8 +1,9 @@
-"""The watch list through `Service`, with GitHub replaced by a dict."""
+"""The release list through `Service`, with GitHub replaced by a dict."""
 
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,8 +17,10 @@ from overpkg.core.models import (
     Installed,
     Inventory,
     Release,
+    ReleaseAsset,
     ReleaseCandidate,
     Scope,
+    WatchedRepo,
 )
 from overpkg.core.service import Service
 from tests.fakes import RecordingRunner, release
@@ -68,6 +71,8 @@ def inventory(version: str) -> Inventory:
 
 
 DEB = ReleaseCandidate("o/tool", "tool", "1.0.0", "a .deb", "apt", "tool")
+MISSING = ReleaseCandidate("o/missing", "missing", "1", "")
+UNKNOWN = ReleaseCandidate("o/unknown", "unknown", "", "", path=Path("/x/unknown"))
 
 
 async def test_watch_with_explicit_version(svc: Service) -> None:
@@ -99,6 +104,7 @@ async def test_linked_package_follows_the_inventory(
     [status] = (await svc.releases(inventory("1.2.0-1"))).statuses
     assert (status.installed, status.new) == ("1.2.0-1", ())
     # The package was removed: fall back to the last recorded version.
+    detected.clear()
     [status] = (await svc.releases(Inventory(()))).statuses
     assert (status.installed, status.live) == ("1.0.0", False)
 
@@ -121,12 +127,101 @@ async def test_linked_file_follows_the_file(
     assert (status.installed, status.live, status.new) == ("1.2.0", True, ())
 
 
-async def test_explicit_version_is_not_overruled_by_detection(
+async def test_detected_software_is_on_the_list_by_itself(
+    svc: Service, gh: FakeGitHub, detected: list[ReleaseCandidate]
+) -> None:
+    gh.repos["o/empty"] = []
+    detected += [DEB, ReleaseCandidate("o/empty", "empty", "1", ""), MISSING, UNKNOWN]
+    gh.repos["o/unknown"] = [release("v3"), release("v2")]
+    report = await svc.releases(inventory("1.0.0"))
+    # Repositories without releases or that are gone are left out, without complaints.
+    assert [s.watch.repo for s in report.statuses] == ["o/tool", "o/unknown"]
+    assert report.failures == ()
+    tool, unknown = report.statuses
+    assert (tool.installed, tool.live, len(tool.new)) == ("1.0.0", True, 2)
+    # Nothing is new when the version is unknown, until a later release appears.
+    assert (unknown.installed, unknown.new, unknown.watch.seen) == (None, (), "v3")
+    gh.repos["o/unknown"].insert(0, release("v4"))
+    report = await svc.releases(inventory("1.0.0"), refresh=True)
+    assert [r.tag for r in report.statuses[1].new] == ["v4"]
+
+
+async def test_detected_entries_leave_with_the_software(
+    svc: Service, detected: list[ReleaseCandidate]
+) -> None:
+    detected.append(DEB)
+    await svc.releases(inventory("1.0.0"))
+    detected.clear()
+    # apt could not be read: the package may still be there.
+    failed = Inventory((), (AdapterFailure("apt", "locked"),))
+    assert len((await svc.releases(failed)).statuses) == 1
+    assert (await svc.releases(Inventory(()))).statuses == ()
+
+
+async def test_added_entry_is_linked_once_detected(
+    svc: Service, detected: list[ReleaseCandidate]
+) -> None:
+    await svc.watch_release("o/tool", version="1.1.0")
+    detected.append(ReleaseCandidate("o/tool", "tool", "", "", path=Path("/x/tool")))
+    [status] = (await svc.releases()).statuses
+    assert (status.watch.path, status.installed) == (Path("/x/tool"), "1.1.0")
+    # Another copy took over: the recorded version was not its version.
+    detected[:] = [ReleaseCandidate("o/tool", "tool", "", "", path=Path("/y/tool"))]
+    [status] = (await svc.releases()).statuses
+    assert (status.watch.path, status.installed) == (Path("/y/tool"), None)
+    detected.clear()
+    assert len((await svc.releases()).statuses) == 1  # added by hand, so it stays
+
+
+async def test_version_in_use_wins_over_older_ones(
+    svc: Service, detected: list[ReleaseCandidate]
+) -> None:
+    detected.append(ReleaseCandidate("o/tool", "tool", "1.2.0", "", "mise", "ubi:o/tool"))
+    old = Installed("mise", "ubi:o/tool", "1.0.0", Scope.USER, explicit=False)
+    new = Installed("mise", "ubi:o/tool", "1.2.0", Scope.USER, (Path("/x/tool"),))
+    [status] = (await svc.releases(Inventory((old, new)))).statuses
+    assert (status.installed, status.new) == ("1.2.0", ())
+
+
+async def test_ignored_until_added_again(svc: Service, detected: list[ReleaseCandidate]) -> None:
+    detected.append(DEB)
+    await svc.releases(inventory("1.0.0"))
+    svc.unwatch_release("tool")
+    report = await svc.releases(inventory("1.0.0"))
+    assert report.statuses == () and [w.repo for w in report.ignored] == ["o/tool"]
+    with pytest.raises(ValueError, match="not on the release list"):
+        svc.unwatch_release("tool")
+    assert (await svc.watch_release("o/tool", inventory=inventory("1.0.0"))).live
+    report = await svc.releases(inventory("1.0.0"))
+    assert len(report.statuses) == 1 and report.ignored == ()
+
+
+async def test_readable_version_wins_over_an_entered_one(
     svc: Service, detected: list[ReleaseCandidate]
 ) -> None:
     detected.append(DEB)
     status = await svc.watch_release("o/tool", version="1.1.0", inventory=inventory("1.0.0"))
-    assert (status.installed, status.live) == ("1.1.0", False)
+    assert (status.installed, status.live) == ("1.0.0", True)
+
+
+async def test_many_failures_are_one_message(
+    svc: Service, gh: FakeGitHub, detected: list[ReleaseCandidate]
+) -> None:
+    detected += [ReleaseCandidate(f"o/r{i}", f"r{i}", "1", "") for i in range(5)]
+    gh.error = HttpError("offline")
+    [failure] = (await svc.releases()).failures
+    assert failure.error == "5 repositories could not be checked, first offline"
+
+
+async def test_update_is_offered_or_explained(
+    svc: Service, detected: list[ReleaseCandidate]
+) -> None:
+    status = await svc.watch_release("o/tool", version="1.0.0")
+    assert status.update is None and "did not find an installed copy" in status.blocked
+    assert (await svc.set_release_version("o/tool")).blocked == ""
+    detected.append(DEB)
+    [status] = (await svc.releases(inventory("1.0.0"))).statuses
+    assert "no .deb" in status.blocked
 
 
 async def test_rewatching_keeps_what_is_known(svc: Service, gh: FakeGitHub) -> None:
@@ -155,7 +250,7 @@ async def test_set_version(svc: Service) -> None:
     assert (status.installed, status.new) == ("v1.2.0", ())
     with pytest.raises(ValueError, match="1 to 100"):
         await svc.set_release_version("o/tool", " ")
-    with pytest.raises(ValueError, match="not watched"):
+    with pytest.raises(ValueError, match="not on the release list"):
         await svc.set_release_version("o/other", "1")
 
 
@@ -172,15 +267,8 @@ async def test_unwatch(svc: Service) -> None:
     await svc.watch_release("o/tool")
     svc.unwatch_release("O/TOOL")
     assert (await svc.releases()).statuses == ()
-    with pytest.raises(ValueError, match="not watched"):
+    with pytest.raises(ValueError, match="not on the release list"):
         svc.unwatch_release("o/tool")
-
-
-async def test_detection_hides_watched(svc: Service, detected: list[ReleaseCandidate]) -> None:
-    other = ReleaseCandidate("o/other", "other", "", "")
-    detected.extend([DEB, other])
-    await svc.watch_release("o/tool")
-    assert (await svc.detect_releases()).candidates == (other,)
 
 
 async def test_cache_and_refresh(svc: Service, gh: FakeGitHub) -> None:
@@ -226,6 +314,29 @@ async def test_repository_without_releases(svc: Service, gh: FakeGitHub) -> None
 def test_unreadable_cache_is_ignored(tmp_path: Path) -> None:
     with closing(store.connect(tmp_path / "db")) as conn:
         conn.execute("INSERT INTO release_cache VALUES ('o/r', '2026-01-01', '[{\"x\": 1}]')")
+        assert store.release_cache_get(conn, "o/r") is None
+
+
+def test_cache_keeps_assets(tmp_path: Path) -> None:
+    asset = ReleaseAsset("a", "https://github.com/o/r/releases/download/v1/a", 1, "sha256:0")
+    entry = replace(release("v1"), assets=(asset,))
+    with closing(store.connect(tmp_path / "db")) as conn:
+        store.release_cache_put(conn, "o/r", [entry], datetime.now(UTC))
+        cached = store.release_cache_get(conn, "o/r")
+    assert cached is not None and cached[1] == [entry]
+
+
+def test_upgrade_from_schema_v6_keeps_the_list(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    with closing(store.connect(path)) as conn:
+        store.watch_put(conn, WatchedRepo("o/r", "r", "1.0", "v1"))
+        store.release_cache_put(conn, "o/r", [], datetime.now(UTC))
+        conn.execute("ALTER TABLE watched_repos DROP COLUMN auto")
+        conn.execute("ALTER TABLE watched_repos DROP COLUMN ignored")
+        conn.execute("PRAGMA user_version=6")
+        conn.commit()
+    with closing(store.connect(path)) as conn:
+        assert store.watch_list(conn) == [WatchedRepo("o/r", "r", "1.0", "v1")]
         assert store.release_cache_get(conn, "o/r") is None
 
 

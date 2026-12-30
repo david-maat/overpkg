@@ -9,9 +9,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
+from overpkg.core.adapter import CommandResult, FileInstall
 from overpkg.core.models import Step, StepResult
 from overpkg.core.runner import TERMINATE_GRACE_SECONDS
-from overpkg.helper import wire
+from overpkg.helper import install, wire
 from overpkg.helper.trust import verify_helper_trust
 
 type Launcher = Literal["auto", "pkexec", "sudo"]
@@ -59,6 +60,14 @@ def helper_argv(
     """
     if not Path(python).is_absolute():
         raise ValueError(f"python path must be absolute: {python!r}")
+    prefix = launch_prefix(launcher, isatty=isatty, noninteractive=noninteractive)
+    return [*prefix, python, "-I", "-m", "overpkg.helper"]
+
+
+def launch_prefix(
+    launcher: Launcher, *, isatty: Callable[[], bool], noninteractive: bool
+) -> list[str]:
+    """The sudo or pkexec command that a root command is appended to."""
     if launcher == "auto":
         prog = "sudo" if isatty() else "pkexec"
     elif launcher in ("pkexec", "sudo"):
@@ -66,7 +75,7 @@ def helper_argv(
     else:
         raise ValueError(f"unknown launcher: {launcher!r}")
     flags = ["-n"] if noninteractive and prog == "sudo" else []
-    return [prog, *flags, python, "-I", "-m", "overpkg.helper"]
+    return [prog, *flags]
 
 
 def helper_stop_seconds() -> float:
@@ -182,6 +191,10 @@ async def spawn_subprocess(argv: Sequence[str]) -> HelperProcess:
     `SubprocessTransport` through its public API if stdout remains open past the grace
     deadline.
     """
+    return await _spawn(argv, stdin=asyncio.subprocess.PIPE, stderr=None)
+
+
+async def _spawn(argv: Sequence[str], *, stdin: int, stderr: int | None) -> HelperProcess:
     if not argv:
         raise ValueError("argv must not be empty")
     loop = asyncio.get_running_loop()
@@ -191,11 +204,20 @@ async def spawn_subprocess(argv: Sequence[str]) -> HelperProcess:
         ),
         argv[0],
         *argv[1:],
-        stdin=asyncio.subprocess.PIPE,
+        stdin=stdin,
         stdout=asyncio.subprocess.PIPE,
+        stderr=stderr,
     )
     proc = asyncio.subprocess.Process(transport, protocol, loop)
     return _SubprocessHelper(proc, transport)
+
+
+async def spawn_script(argv: Sequence[str]) -> HelperProcess:
+    """Like `spawn_subprocess`, but without input and with stderr as part of the output.
+
+    sudo still prompts: it uses the terminal itself, not stdin or stderr.
+    """
+    return await _spawn(argv, stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.STDOUT)
 
 
 async def _drain_lines(lines: AsyncIterator[str]) -> None:
@@ -240,6 +262,7 @@ class HelperClient:
         launcher: Launcher = "auto",
         *,
         spawn: Spawn = spawn_subprocess,
+        spawn_script: Spawn = spawn_script,
         isatty: Callable[[], bool] = sys.stdin.isatty,
         python: str = sys.executable,
         noninteractive: bool = False,
@@ -249,6 +272,7 @@ class HelperClient:
         self._verify = verify  # None: overpkg.helper.trust.verify_helper_trust
         self.noninteractive = noninteractive
         self._spawn = spawn
+        self._spawn_script = spawn_script
         self._isatty = isatty
         self._python = python
 
@@ -364,6 +388,41 @@ class HelperClient:
             stderr = detail
         results.append(StepResult(step=next_step, ok=False, returncode=rc, stderr=stderr))
         return results
+
+    # Downloaded releases (`RootInstaller`). No overpkg code runs as root for these, only the
+    # fixed scripts in `overpkg.helper.install`, so the helper's trust check does not apply.
+
+    async def install_deb(
+        self, path: Path, sha256: str, on_line: Callable[[str], None]
+    ) -> CommandResult:
+        return await self._run_script(install.deb_argv(path, sha256), on_line)
+
+    async def install_files(
+        self, files: Sequence[FileInstall], on_line: Callable[[str], None]
+    ) -> CommandResult:
+        return await self._run_script(install.files_argv(files), on_line)
+
+    async def _run_script(
+        self, script: Sequence[str], on_line: Callable[[str], None]
+    ) -> CommandResult:
+        prefix = launch_prefix(
+            self.launcher, isatty=self._isatty, noninteractive=self.noninteractive
+        )
+        proc = await self._spawn_script([*prefix, *script])
+        output: list[str] = []
+        returncode: int | None = None
+        try:
+            async for raw in proc.lines():
+                line = raw.rpartition("\r")[2]  # dpkg redraws its progress on one line
+                output.append(line)
+                on_line(line)
+            returncode = await proc.wait()
+        finally:
+            if returncode is None:
+                returncode = await _kill_and_wait(proc)
+        if returncode in _PKEXEC_AUTH_CODES and not output:
+            output.append("authorization failed or was cancelled")
+        return CommandResult((*prefix, *script), returncode, "", "\n".join(output))
 
 
 def _failure_stderr(

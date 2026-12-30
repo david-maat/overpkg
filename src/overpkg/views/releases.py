@@ -1,4 +1,4 @@
-"""Rows and changelog text for the GitHub release watch list. Pure data."""
+"""Rows, changelog and update texts for the GitHub release list. Pure data."""
 
 from __future__ import annotations
 
@@ -8,25 +8,30 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 from overpkg.core.models import (
-    DetectionReport,
     Release,
-    ReleaseCandidate,
     ReleaseReport,
     ReleaseStatus,
+    ReleaseUpdate,
+    ReleaseUpdateResult,
+    WatchedRepo,
 )
 
-type RowStatus = Literal["new", "ok", "unknown", "empty", "detected"]
+type RowStatus = Literal["new", "ok", "unknown", "empty", "ignored"]
 
 MAX_NOTES = 10  # releases shown with their full notes; older ones are only listed
 
 _HEADING_RE = re.compile(r"^(#{1,6})(?=\s)")
 _FENCE_RE = re.compile(r"^\s{0,3}(```|~~~)")
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+# Layout tags GitHub renders; the frontends show no HTML, so they would appear as text.
+_TAG_RE = re.compile(
+    r"</?(?:img|picture|source|video|br|p|div|center|details|summary)\b[^<>]*>", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True, slots=True)
 class ReleaseRow:
-    """One watched repository, or a detected one that is not watched yet."""
+    """One repository on the release list, or one the user ignores."""
 
     repo: str
     name: str
@@ -37,16 +42,26 @@ class ReleaseRow:
     status_text: str
     source: str  # where the installed version comes from, "" when unknown
     new_count: int = 0
-    release: ReleaseStatus | None = None  # None for detected rows
-    editable: bool = False  # the user records the installed version
+    release: ReleaseStatus | None = None  # None for ignored rows
+    editable: bool = False  # overpkg cannot read the version, so the user may enter it
+    detected: bool = False  # taking it off the list means ignoring it
 
     @property
     def key(self) -> str:
         return self.repo.lower()
 
     @property
-    def watched(self) -> bool:
-        return self.release is not None
+    def ignored(self) -> bool:
+        return self.release is None
+
+    @property
+    def update(self) -> ReleaseUpdate | None:
+        return self.release.update if self.release is not None else None
+
+    @property
+    def blocked(self) -> str:
+        """Why a newer release cannot be installed from here, "" when it can."""
+        return self.release.blocked if self.release is not None else ""
 
     @property
     def url(self) -> str:
@@ -67,7 +82,7 @@ class ReleaseRow:
         if s.live:
             source = s.watch.manager or str(s.watch.path)
         else:
-            source = "entered by you" if s.installed else ""
+            source = "last recorded" if s.installed else ""
         return cls(
             s.watch.repo,
             s.watch.name,
@@ -80,11 +95,13 @@ class ReleaseRow:
             len(s.new),
             s,
             editable=not s.live,
+            detected=s.watch.linked,
         )
 
     @classmethod
-    def from_candidate(cls, c: ReleaseCandidate) -> ReleaseRow:
-        return cls(c.repo, c.name, c.version, "", "", "detected", "Detected", c.evidence)
+    def from_ignored(cls, w: WatchedRepo) -> ReleaseRow:
+        source = w.manager or (str(w.path) if w.path else "")
+        return cls(w.repo, w.name, w.version or "", "", "", "ignored", "Ignored", source)
 
     def as_dict(self, *, notes: bool = False) -> dict[str, object]:
         out: dict[str, object] = {
@@ -99,25 +116,79 @@ class ReleaseRow:
             out["prereleases"] = self.release.watch.prereleases
             out["checked"] = self.release.checked
             out["new"] = [_release_dict(r, notes=notes) for r in self.release.new]
+            out["update"] = update_dict(self.update) if self.update is not None else None
+            out["blocked"] = self.blocked or None
         return out
 
 
 def _release_dict(release: Release, *, notes: bool) -> dict[str, object]:
     data: dict[str, object] = asdict(release)
+    del data["assets"]
     if not notes:
         del data["body"]
     return data
 
 
-def release_rows(
-    report: ReleaseReport, detected: DetectionReport | None = None
-) -> list[ReleaseRow]:
-    """Watched repositories with new releases first, the rest, then detected ones."""
+def release_rows(report: ReleaseReport, *, ignored: bool = False) -> list[ReleaseRow]:
+    """Repositories with new releases first, then the rest, then (if asked) ignored ones."""
     rows = [ReleaseRow.from_status(s) for s in report.statuses]
     rows.sort(key=lambda r: r.status != "new")
-    if detected is not None:
-        rows.extend(ReleaseRow.from_candidate(c) for c in detected.candidates)
+    if ignored:
+        rows.extend(ReleaseRow.from_ignored(w) for w in report.ignored)
     return rows
+
+
+# --- updates -----------------------------------------------------------------------------
+
+
+def available_updates(rows: Sequence[ReleaseRow]) -> list[ReleaseUpdate]:
+    """What "update all" installs: only copies known to be older than the latest release."""
+    return [r.update for r in rows if r.status == "new" and r.update is not None]
+
+
+def update_dict(update: ReleaseUpdate) -> dict[str, object]:
+    return {
+        "repo": update.repo,
+        "name": update.name,
+        "current": update.current,
+        "version": update.tag,
+        "actions": list(update.actions),
+        "warnings": list(update.warnings),
+        "needs_root": update.needs_root,
+    }
+
+
+def update_title(updates: Sequence[ReleaseUpdate]) -> str:
+    if len(updates) == 1:
+        return f"Update {updates[0].name} to {updates[0].tag}"
+    return f"Update {len(updates)} programs"
+
+
+def update_text(updates: Sequence[ReleaseUpdate]) -> str:
+    """What the updates will do, shown before asking for confirmation."""
+    parts: list[str] = []
+    for u in updates:
+        lines = [f"{u.name}: {u.current or 'unknown version'} -> {u.tag}  ({u.repo})"]
+        lines += [f"  - {action}" for action in u.actions]
+        lines += [f"  ! {warning}" for warning in u.warnings]
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
+
+
+def update_summary(results: Sequence[ReleaseUpdateResult]) -> str:
+    """E.g. "Updated gh to v2.82.0" or "Updated 2 of 3 programs; fzf: <error>"."""
+    failed = [r for r in results if not r.ok]
+    if len(results) == 1 and failed:
+        return f"Could not update {failed[0].update.name}: {failed[0].error}"
+    if len(results) == 1:
+        return f"Updated {results[0].update.name} to {results[0].update.tag}"
+    if not failed:
+        return f"Updated {len(results)} programs"
+    errors = "; ".join(f"{r.update.name}: {r.error}" for r in failed)
+    return f"Updated {len(results) - len(failed)} of {len(results)} programs; {errors}"
+
+
+# --- changelog ---------------------------------------------------------------------------
 
 
 def day(release: Release) -> str:
@@ -128,7 +199,7 @@ def overview_title(s: ReleaseStatus) -> str:
     """E.g. "3 new releases since 1.2.0"."""
     if s.new:
         count = f"{len(s.new)}{'+' if s.truncated else ''}"
-        since = s.installed or "you started watching"
+        since = s.installed or "it was added"
         return f"{count} new release{'s' if len(s.new) != 1 else ''} since {since}"
     if s.latest is None:
         return "No releases found" if s.checked else "Not checked yet"
@@ -159,7 +230,7 @@ def _notes(release: Release) -> str:
 
 
 def _tidy(body: str) -> str:
-    """Drop HTML comments, nest headings under the release title and close open code fences."""
+    """Drop HTML comments and layout tags, nest headings and close open code fences."""
     lines: list[str] = []
     fence: str | None = None
     for line in _COMMENT_RE.sub("", body).splitlines():
@@ -171,6 +242,7 @@ def _tidy(body: str) -> str:
                 fence = None
         elif fence is None:
             line = _HEADING_RE.sub(lambda m: "#" * min(len(m.group(1)) + 2, 6), line)
+            line = _TAG_RE.sub("", line)
         lines.append(line)
     if fence is not None:
         lines.append(fence)

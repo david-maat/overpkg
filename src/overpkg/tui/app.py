@@ -5,7 +5,7 @@ Presents five tabs over `ServiceAPI`:
 - Updates: selectable outdated packages with simulation review, live progress log and upgrades.
 - Duplicates: PATH shadowing tree showing the winning executable and shadowed copies.
 - Migrate: move curated tools between managers and roll back past migrations.
-- Releases: watched GitHub repositories, their new releases and changelogs.
+- Releases: installed software from GitHub, its new releases, changelogs and updates.
 
 Root authentication: before executing a plan that needs root, `overpkg.tui.common.root_gate`
 defaults to `sudo_gate`, which suspends the Textual app (`App.suspend()`) and runs `sudo -v`
@@ -164,7 +164,7 @@ class OverpkgApp(App[None]):
             with TabPane("Migrate", id="migrate"):
                 yield MigratePane(self.service, guard=self.operations, id="migrate-pane")
             with TabPane("Releases", id="releases"):
-                yield ReleasesPane(self.service, id="releases-pane")
+                yield ReleasesPane(self.service, guard=self.operations, id="releases-pane")
         yield Static("", id="failures", markup=False)
         yield Footer()
 
@@ -262,7 +262,10 @@ class OverpkgApp(App[None]):
             table.update_cell(row_key, self._check_col, marker)
 
     def action_upgrade(self) -> None:
-        """Start upgrading the currently selected outdated packages."""
+        """Start upgrading the selected outdated packages, or the selected release."""
+        if self.query_one(TabbedContent).active == "releases":
+            self.query_one(ReleasesPane).action_update()
+            return
         selected = [c.update for k, c in self._updates_by_key.items() if k in self._selected_keys]
         if not selected:
             self.notify("Select updates first (space)")
@@ -297,12 +300,19 @@ class OverpkgApp(App[None]):
         for failure in message.failures:
             self.notify(f"{failure.manager}: {failure.error}", severity="warning")
 
+    def on_releases_pane_updated(self, _message: ReleasesPane.Updated) -> None:
+        """Refresh every tab after new releases were installed."""
+        self._load_all()
+
     def _dispatch_event(self, event: Event, operation: str | None = None) -> None:
         """Route progress events to the log of the operation that emitted them."""
         if not self.is_running:
             return
         if operation in ("migrate", "undo"):
             self.query_one(MigratePane).write_event(event)
+        elif operation == "release update":
+            if event.kind != "step-done":
+                self.query_one(ReleasesPane).show_progress(event.detail)
         else:
             self.query_one("#updates-log", Log).write_line(event_line(event))
 

@@ -11,7 +11,6 @@ from typing import Protocol
 
 from overpkg.core.adapter import Adapter
 from overpkg.core.models import (
-    DetectionReport,
     ExecutionReport,
     Inventory,
     JournalEntry,
@@ -22,6 +21,8 @@ from overpkg.core.models import (
     Plan,
     ReleaseReport,
     ReleaseStatus,
+    ReleaseUpdate,
+    ReleaseUpdateResult,
     Update,
 )
 
@@ -42,10 +43,12 @@ class ServiceAPI(Protocol):
     async def migrate(self, mplan: MigrationPlan) -> MigrationResult: ...
     async def rollback(self, journal_id: int) -> MigrationResult: ...
     def journal(self, limit: int = 50) -> list[JournalEntry]: ...
-    async def detect_releases(self, inventory: Inventory | None = None) -> DetectionReport: ...
     async def releases(
         self, inventory: Inventory | None = None, *, refresh: bool = False
     ) -> ReleaseReport: ...
+    async def update_releases(
+        self, updates: Sequence[ReleaseUpdate]
+    ) -> list[ReleaseUpdateResult]: ...
     async def watch_release(
         self,
         repo: str,

@@ -10,13 +10,14 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import tomllib
 from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 from overpkg.core import binaryinfo
 from overpkg.core.adapter import Runner
+from overpkg.core.adapters import uv_tool
 from overpkg.core.github import parse_repo
 from overpkg.core.identity import load_curated
 from overpkg.core.models import AdapterFailure, DetectionReport, Installed, ReleaseCandidate
@@ -73,7 +74,8 @@ def _candidate(pkg: Installed, repo: str, evidence: str) -> ReleaseCandidate:
 def _from_sources(packages: Sequence[Installed]) -> list[ReleaseCandidate]:
     """Packages a language manager installed straight from a GitHub URL."""
     out: list[ReleaseCandidate] = []
-    for pkg in packages:
+    # mise keeps old versions installed; the one a config asks for is the one in use.
+    for pkg in sorted(packages, key=lambda p: (not p.explicit, not p.binaries)):
         repo = None
         if pkg.manager == "mise":
             match = _MISE_RE.fullmatch(pkg.name)
@@ -83,7 +85,10 @@ def _from_sources(packages: Sequence[Installed]) -> list[ReleaseCandidate]:
         elif pkg.manager == "uv-tool":
             repo = _github_url(_uv_source(pkg))
         if repo is not None:
-            out.append(_candidate(pkg, repo, f"installed from GitHub by {pkg.manager}"))
+            candidate = _candidate(pkg, repo, f"installed from GitHub by {pkg.manager}")
+            if pkg.manager == "mise":  # packages are called "github:owner/name"
+                candidate = replace(candidate, name=repo.rpartition("/")[2])
+            out.append(candidate)
     return out
 
 
@@ -93,17 +98,10 @@ def _github_url(source: str | None) -> str | None:
 
 def _uv_source(pkg: Installed) -> str | None:
     """The URL in the receipt uv keeps at the root of each tool environment."""
-    for binary in pkg.binaries:
-        try:
-            receipt = binary.resolve().parent.parent / "uv-receipt.toml"
-            data = tomllib.loads(receipt.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        tool = cast(dict[str, Any], data.get("tool", {}))
-        for req in cast(list[dict[str, Any]], tool.get("requirements", [])):
-            if req.get("name") == pkg.name:
-                source = req.get("url") or req.get("git")
-                return source if isinstance(source, str) else None
+    for req in cast(list[dict[str, Any]], uv_tool.receipt(pkg).get("requirements", [])):
+        if req.get("name") == pkg.name:
+            source = req.get("url") or req.get("git")
+            return source if isinstance(source, str) else None
     return None
 
 

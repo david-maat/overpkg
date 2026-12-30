@@ -4,18 +4,20 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any
 
 import pytest
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.pilot import Pilot
-from textual.widgets import DataTable, Input, Markdown, Static
+from textual.widgets import DataTable, Input, Markdown, Static, Tabs
 
 from overpkg.core.models import AdapterFailure, ReleaseReport
 from overpkg.tui.app import OverpkgApp
+from overpkg.tui.common import ReviewScreen
 from overpkg.tui.releases import Changelog, ReleasesPane
-from tests.fakes import FakeService, release_status, sample_inventory
+from tests.fakes import FakeService, release_status, release_update, sample_inventory
 
 
 class _HostApp(App[None]):
@@ -23,9 +25,13 @@ class _HostApp(App[None]):
         super().__init__()
         self.service = service
         self.opened: list[str] = []
+        self.updated = 0
 
     def compose(self) -> ComposeResult:
         yield ReleasesPane(self.service)
+
+    def on_releases_pane_updated(self) -> None:
+        self.updated += 1
 
     def open_url(self, url: str, *, new_tab: bool = True) -> None:
         self.opened.append(url)
@@ -61,24 +67,75 @@ async def test_table_and_changelog_follow_the_cursor() -> None:
     async with host(FakeService()) as (_app, pane, pilot):
         assert [(r[1], r[5]) for r in rows(pane)] == [
             ("cli/cli", "2 new"),
+            ("junegunn/fzf", "1 new"),
             ("sharkdp/fd", "Up to date"),
-            ("junegunn/fzf", "Detected"),
         ]
-        assert title(pane) == "cli/cli: 2 new releases since 2.80.0"
+        assert title(pane) == (
+            "cli/cli: 2 new releases since 2.80.0. Press u to update to v2.82.0."
+        )
         assert "Notes for v2.81.0" in pane.query_one(Changelog).source
         await pilot.press("down", "down")
         await settle(pilot)
-        assert title(pane) == "junegunn/fzf: Go build information"
+        assert title(pane) == "sharkdp/fd: Up to date with v10.0.0"
 
 
-async def test_watch_a_detected_repository_keeps_it_selected() -> None:
+async def test_update_after_review() -> None:
     fake = FakeService()
-    async with host(fake) as (_app, pane, pilot):
-        await pilot.press("down", "down", "w")
+    async with host(fake) as (app, pane, pilot):
+        await pilot.press("u")
+        await pilot.pause()
+        assert isinstance(app.screen, ReviewScreen)
+        await pilot.press("n")
         await settle(pilot)
-        assert ("watch_release", ("junegunn/fzf", None, False)) in fake.calls
-        assert "Detected" not in [r[5] for r in rows(pane)]
-        assert title(pane).startswith("junegunn/fzf: Latest release")
+        assert "update_releases" not in fake.called() and not pane.operations.busy
+        await pilot.press("U")
+        await pilot.pause()
+        await pilot.press("y")
+        await settle(pilot)
+        assert ("update_releases", ["cli/cli"]) in fake.calls
+        assert app.updated == 1 and not pane.operations.busy
+        assert any("Updated cli to v2.82.0" in n.message for n in app._notifications)
+
+
+async def test_update_needing_root_stops_without_it() -> None:
+    fake = FakeService()
+    first = fake.releases_result.statuses[1]
+    fake.releases_result = ReleaseReport((replace(first, update=release_update(first, root=True)),))
+    async with host(fake) as (app, _pane, pilot):
+        setattr(app, "root_gate", lambda _app: False)  # noqa: B010
+        await pilot.press("u")
+        await pilot.pause()
+        await pilot.press("y")
+        await settle(pilot)
+        assert "update_releases" not in fake.called()
+
+
+async def test_blocked_update_says_why() -> None:
+    fake = FakeService()
+    async with host(fake) as (app, pane, pilot):
+        await pilot.press("down")
+        await settle(pilot)
+        assert title(pane).endswith("Cannot update: v0.76.0 has no program for this system.")
+        await pilot.press("u", "down", "u")
+        await settle(pilot)
+        messages = [n.message for n in app._notifications]
+        assert messages == ["v0.76.0 has no program for this system", "fd is up to date"]
+
+
+async def test_u_updates_the_release_from_the_tab_bar() -> None:
+    fake = FakeService()
+    app = OverpkgApp(lambda _sink: fake)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle(pilot)
+        await pilot.press("5")
+        app.query_one(Tabs).focus()
+        await settle(pilot)
+        await pilot.press("u")
+        await pilot.pause()
+        assert isinstance(app.screen, ReviewScreen)
+        await pilot.press("y")
+        await settle(pilot)
+        assert fake.called().count("inventory") == 2  # everything is reloaded
 
 
 async def test_add_by_typing() -> None:
@@ -105,7 +162,7 @@ async def test_failed_add_keeps_the_input() -> None:
         assert len(rows(pane)) == 3
 
 
-async def test_have_latest_unwatch_check_and_open() -> None:
+async def test_have_latest_remove_check_and_open() -> None:
     fake = FakeService()
     async with host(fake) as (app, pane, pilot):
         await pilot.press("o", "i")
@@ -116,6 +173,7 @@ async def test_have_latest_unwatch_check_and_open() -> None:
         await pilot.press("d")
         await settle(pilot)
         assert "cli/cli" not in [r[1] for r in rows(pane)]
+        await pilot.press("down")
         # sharkdp/fd is linked to apt, so its version cannot be entered by hand.
         await pilot.press("i", "c")
         await settle(pilot)
@@ -150,7 +208,7 @@ async def test_app_loads_the_tab_and_survives_failures() -> None:
         await settle(pilot)
         await pilot.press("5")
         await settle(pilot)
-        assert [r[5] for r in rows(app.query_one(ReleasesPane))] == ["Detected"]
+        assert rows(app.query_one(ReleasesPane)) == []
         assert any("o/r: offline" in n.message for n in app._notifications)
         fake.fail_releases = RuntimeError("database is locked")
         app.action_refresh()

@@ -27,6 +27,8 @@ from overpkg.core.models import (
     OutdatedReport,
     PathResolution,
     Plan,
+    ReleaseUpdate,
+    ReleaseUpdateResult,
     Update,
 )
 from overpkg.gui import ServiceFactory
@@ -53,6 +55,7 @@ from overpkg.views.plans import (
     result_rows,
     upgrade_review_text,
 )
+from overpkg.views.releases import update_summary, update_text, update_title
 from overpkg.views.rows import DupeRow, PackageRow
 from overpkg.views.service import ServiceAPI
 
@@ -230,6 +233,7 @@ class MainWindow(QMainWindow):
         self.migrate_tab.status_message.connect(self._show_outcome)
         self.migrate_tab.changed.connect(self.refresh)
         self.releases_page.status_message.connect(self._show_outcome)
+        self.releases_page.update_requested.connect(self.update_releases)
         self.releases_page.counted.connect(
             lambda n: self.sidebar.set_count("releases", n, accent=True)
         )
@@ -266,6 +270,7 @@ class MainWindow(QMainWindow):
         if not isValid(self):
             return
         self.updates_page.set_busy(self.operations.busy, self.operations.reason)
+        self.releases_page.set_busy(self.operations.busy, self.operations.reason)
         if self._close_pending and not self.operations.busy:
             self._close_pending = False
             QTimer.singleShot(0, self.close)
@@ -442,6 +447,44 @@ class MainWindow(QMainWindow):
             if self.progress is not None:
                 self.progress.finish(message)
             self._show_outcome(message)
+        finally:
+            self.operations.release(token)
+
+    # --- GitHub releases ------------------------------------------------------------------
+
+    def update_releases(self, updates: Sequence[ReleaseUpdate]) -> None:
+        """Confirm and install new releases."""
+        token = self.operations.acquire("release update")
+        if token is None:
+            self.statusBar().showMessage(self.operations.reason)
+            return
+        submitted = False
+        try:
+            title = update_title(updates)
+            if not self.confirm(self, title, update_text(updates), True):
+                self.statusBar().showMessage("Update cancelled")
+                return
+            self._result_note = ""
+            self.progress = ProgressDialog(title, self)
+            self.progress.show()
+            self.statusBar().showMessage(f"{title}…")
+            self.runner.submit(
+                lambda: self.service.update_releases(updates),
+                lambda results: self._on_releases_updated(results, token),
+                lambda exc: self._on_execute_error(exc, token),
+            )
+            submitted = True
+        finally:
+            if not submitted:
+                self.operations.release(token)
+
+    def _on_releases_updated(self, results: Sequence[ReleaseUpdateResult], token: int) -> None:
+        try:
+            summary = update_summary(results)
+            if self.progress is not None:
+                self.progress.finish(summary)
+            self._show_outcome(summary)
+            self.refresh()
         finally:
             self.operations.release(token)
 

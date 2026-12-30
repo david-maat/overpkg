@@ -1,4 +1,4 @@
-"""GitHub releases page: watched and detected repositories plus a changelog overview."""
+"""GitHub releases page: installed software from GitHub, its changelogs, and updating it."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from shiboken6 import isValid
 
 from overpkg.core.models import (
     AdapterFailure,
-    DetectionReport,
     Inventory,
     ReleaseReport,
     ReleaseStatus,
@@ -49,6 +48,7 @@ from overpkg.views.plans import describe_error
 from overpkg.views.releases import (
     ReleaseRow,
     RowStatus,
+    available_updates,
     changelog_markdown,
     is_web_url,
     overview_title,
@@ -63,18 +63,18 @@ _STATUS_FILTERS: tuple[tuple[str, RowStatus | None], ...] = (
     ("New releases", "new"),
     ("Up to date", "ok"),
     ("Version unknown", "unknown"),
-    ("Detected", "detected"),
+    ("Ignored", "ignored"),
 )
 _STATUS_TONES: dict[RowStatus, str | None] = {
     "new": "update",
     "unknown": "neutral",
-    "detected": "duplicate",
+    "ignored": "neutral",
 }
 
 
 @dataclass(frozen=True, slots=True)
 class WatchRequest:
-    """What the user entered in the "Watch repository" dialog."""
+    """What the user entered in the "Add repository" dialog."""
 
     repo: str
     version: str | None
@@ -84,7 +84,7 @@ class WatchRequest:
 class WatchDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Watch repository")
+        self.setWindowTitle("Add repository")
         self.setMinimumWidth(420)
         self.repo = QLineEdit()
         self.repo.setPlaceholderText("owner/name or a GitHub URL")
@@ -95,7 +95,7 @@ class WatchDialog(QDialog):
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setText("Watch")
+        ok.setText("Add")
         ok.setEnabled(False)
         self.repo.textChanged.connect(lambda t: ok.setEnabled(bool(t.strip())))
         buttons.accepted.connect(self.accept)
@@ -103,6 +103,8 @@ class WatchDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(10)
+        hint = label("Software that overpkg finds is on the list already.", "meta")
+        layout.addWidget(hint)
         layout.addWidget(label("Repository"))
         layout.addWidget(self.repo)
         layout.addWidget(label("Installed version"))
@@ -249,11 +251,14 @@ class ReleasesFilterProxy(RowFilterProxy):
             return False
         model = self.sourceModel()
         row = model.data(model.index(source_row, 0, source_parent), ROW_ROLE)
-        return self._status is None or row.status == self._status
+        if self._status is None:
+            return row.status != "ignored"
+        return row.status == self._status
 
 
 class ReleasesPage(QWidget):
-    counted = Signal(int)  # watched repositories with new releases
+    counted = Signal(int)  # repositories with new releases
+    update_requested = Signal(object)  # list[ReleaseUpdate] to review and install
     checked = Signal(object)  # tuple[AdapterFailure, ...] of the last check
     status_message = Signal(str)
 
@@ -283,6 +288,10 @@ class ReleasesPage(QWidget):
         self.add_button = Button("Add repository", "secondary", icon="tag")
         self.add_button.setObjectName("releases_add")
         self.add_button.clicked.connect(self.add_repository)
+        self.update_all_button = Button("Update all", "primary", icon="up", small=True)
+        self.update_all_button.setObjectName("releases_update_all")
+        self.update_all_button.clicked.connect(self._update_all)
+        self.update_all_button.setVisible(False)
         header.add_action(self.check_button)
         header.add_action(self.add_button)
 
@@ -310,7 +319,10 @@ class ReleasesPage(QWidget):
         primary = vbox(spacing=17)
         primary.addWidget(header)
         primary.addLayout(toolbar)
-        primary.addWidget(self.count_label)
+        counts = hbox(spacing=8)
+        counts.addWidget(self.count_label, stretch=1)
+        counts.addWidget(self.update_all_button)
+        primary.addLayout(counts)
         primary.addWidget(self.view, stretch=1)
 
         # --- changelog panel --------------------------------------------------------------
@@ -320,15 +332,25 @@ class ReleasesPage(QWidget):
         self.kv_installed = KeyValue("Installed version", mono=True)
         self.kv_latest = KeyValue("Latest release", mono=True)
         self.kv_source = KeyValue("Version from")
+        self.blocked_label = label("", "meta")
+        self.blocked_label.setWordWrap(True)
         self._facts = self.panel.add_section(
-            self.hero, self.kv_installed, self.kv_latest, self.kv_source, spacing=12
+            self.hero,
+            self.kv_installed,
+            self.kv_latest,
+            self.kv_source,
+            self.blocked_label,
+            spacing=12,
         )
         self.changelog = ChangelogView()
         self._notes_section = self.panel.add_section(self.changelog)
 
-        self.watch_button = Button("Watch releases", "primary", icon="tag")
-        self.watch_button.setObjectName("release_watch")
-        self.watch_button.clicked.connect(self._watch_selected)
+        self.update_button = Button("Update", "primary", icon="up")
+        self.update_button.setObjectName("release_update")
+        self.update_button.clicked.connect(self._update_selected)
+        self.restore_button = Button("Stop ignoring", "primary", icon="tag")
+        self.restore_button.setObjectName("release_restore")
+        self.restore_button.clicked.connect(self._restore)
         self.version_button = Button("Set version", "panel", icon="check")
         self.version_button.setObjectName("release_version")
         self.version_button.clicked.connect(self._set_version)
@@ -336,14 +358,16 @@ class ReleasesPage(QWidget):
         self.open_button.setObjectName("release_open")
         self.open_button.setToolTip("Open the releases on GitHub")
         self.open_button.clicked.connect(self._open_selected)
-        self.unwatch_button = Button("Unwatch", "panel", icon="close")
-        self.unwatch_button.setObjectName("release_unwatch")
-        self.unwatch_button.clicked.connect(self._unwatch)
+        self.remove_button = Button("Ignore", "panel", icon="close")
+        self.remove_button.setObjectName("release_remove")
+        self.remove_button.clicked.connect(self._remove)
         secondary = QWidget()
         secondary.setLayout(
-            hbox(self.version_button, self.open_button, self.unwatch_button, spacing=8)
+            hbox(self.version_button, self.open_button, self.remove_button, spacing=8)
         )
-        self._actions = self.panel.add_section(self.watch_button, secondary, spacing=10)
+        self._actions = self.panel.add_section(
+            self.update_button, self.restore_button, secondary, spacing=10
+        )
         panel_layout = self.panel.layout()
         if isinstance(panel_layout, QVBoxLayout):
             panel_layout.setStretchFactor(self._notes_section, 1)
@@ -368,20 +392,16 @@ class ReleasesPage(QWidget):
     # --- loading ------------------------------------------------------------------------
 
     def load(self, inventory: Inventory, *, refresh: bool = False) -> None:
-        """Check watched repositories and detect others, on the worker thread."""
+        """Compare what is installed with its releases, on the worker thread."""
         self._inventory = inventory
         self._generation += 1
         generation = self._generation
         self.check_button.setEnabled(False)
         self.count_label.setText("Checking GitHub…")
 
-        async def work() -> tuple[ReleaseReport, DetectionReport]:
-            report = await self.service.releases(inventory, refresh=refresh)
-            return report, await self.service.detect_releases(inventory)
-
         self.runner.submit(
-            work,
-            lambda result: self._loaded(result[0], result[1], generation),
+            lambda: self.service.releases(inventory, refresh=refresh),
+            lambda report: self._loaded(report, generation),
             lambda exc: self._load_failed(exc, generation),
         )
 
@@ -389,19 +409,18 @@ class ReleasesPage(QWidget):
         if self._inventory is not None:
             self.load(self._inventory, refresh=refresh)
 
-    def _loaded(self, report: ReleaseReport, detected: DetectionReport, generation: int) -> None:
+    def _loaded(self, report: ReleaseReport, generation: int) -> None:
         if generation != self._generation:
             return
         self.check_button.setEnabled(True)
         self._syncing = True
         try:
-            self.model.set_rows(release_rows(report, detected))
+            self.model.set_rows(release_rows(report, ignored=True))
         finally:
             self._syncing = False
         self._sync_selection()
         self.counted.emit(sum(1 for s in report.statuses if s.new))
-        failures: tuple[AdapterFailure, ...] = (*report.failures, *detected.failures)
-        self.checked.emit(failures)
+        self.checked.emit(report.failures)
 
     def _load_failed(self, exc: BaseException, generation: int) -> None:
         if generation != self._generation:
@@ -442,13 +461,17 @@ class ReleasesPage(QWidget):
         self._show(rows[index] if rows else None)
 
     def _sync_count(self) -> None:
-        watched = [r for r in self.model.rows if r.watched]
-        text = f"{len(watched)} watched"
-        if new := sum(1 for r in watched if r.status == "new"):
+        rows: list[ReleaseRow] = list(self.model.rows)
+        listed = [r for r in rows if not r.ignored]
+        text = f"{len(listed)} {'repository' if len(listed) == 1 else 'repositories'}"
+        if new := sum(1 for r in listed if r.status == "new"):
             text += f" · {new} with new releases"
-        if detected := len(self.model.rows) - len(watched):
-            text += f" · {detected} detected"
+        if ignored := len(rows) - len(listed):
+            text += f" · {ignored} ignored"
         self.count_label.setText(text)
+        updates = len(available_updates(listed))
+        self.update_all_button.setVisible(updates > 1)
+        self.update_all_button.setText(f"Update all ({updates})")
 
     def _show(self, row: ReleaseRow | None) -> None:
         self._selected = row
@@ -458,23 +481,29 @@ class ReleasesPage(QWidget):
             kv.setVisible(row is not None)
         if row is None:
             self.hero.set_text(
-                "No repository selected", "Watch a repository to follow its releases."
+                "No repository selected", "Software you installed from GitHub shows up here."
             )
+            self.blocked_label.setVisible(False)
             return
         status = row.release
-        self.hero.set_text(row.name, overview_title(status) if status else row.repo)
+        self.hero.set_text(row.name, overview_title(status) if status else "Ignored")
         self.kv_installed.set_value(row.installed or "unknown")
         self.kv_latest.setVisible(status is not None)
         self.kv_latest.set_value(f"{row.latest} · {row.published}" if row.latest else "none")
         self.kv_source.setVisible(bool(row.source))
-        self.kv_source.key.setText("Version from" if status else "Detected by")
+        self.kv_source.key.setText("Version from" if status else "Installed with")
         self.kv_source.value.setText(_short(row.source))
         self.kv_source.value.setToolTip(row.source)
         self.changelog.show_markdown(changelog_markdown(status) if status else "")
         self.panel.set_section_visible(self._notes_section, status is not None)
-        self.watch_button.setVisible(status is None)
-        self.version_button.setVisible(status is not None and row.editable)
-        self.unwatch_button.setVisible(status is not None)
+        self.blocked_label.setText(f"Cannot update from here: {row.blocked}.")
+        self.blocked_label.setVisible(bool(row.blocked))
+        self.update_button.setText(f"Update to {row.latest}")
+        self.update_button.setVisible(row.update is not None)
+        self.restore_button.setVisible(row.ignored)
+        self.version_button.setVisible(not row.ignored and row.editable)
+        self.remove_button.setText("Ignore" if row.detected else "Remove")
+        self.remove_button.setVisible(not row.ignored)
 
     # --- actions ----------------------------------------------------------------------------
 
@@ -490,7 +519,20 @@ class ReleasesPage(QWidget):
                 )
             )
 
-    def _watch_selected(self) -> None:
+    def set_busy(self, busy: bool, reason: str) -> None:
+        """Block updates while another operation changes the system."""
+        for button in (self.update_button, self.update_all_button):
+            button.setEnabled(not busy)
+            button.setToolTip(reason)
+
+    def _update_selected(self) -> None:
+        if self._selected is not None and self._selected.update is not None:
+            self.update_requested.emit([self._selected.update])
+
+    def _update_all(self) -> None:
+        self.update_requested.emit(available_updates(self.model.rows))
+
+    def _restore(self) -> None:
         row = self._selected
         if row is not None:
             self._edit(lambda: self.service.watch_release(row.repo, inventory=self._inventory))
@@ -505,13 +547,13 @@ class ReleasesPage(QWidget):
                 )
             )
 
-    def _unwatch(self) -> None:
+    def _remove(self) -> None:
         row = self._selected
         if row is None:
             return
 
         def done(_result: object) -> None:
-            self.status_message.emit(f"Stopped watching {row.repo}")
+            self.status_message.emit(f"{'Ignoring' if row.detected else 'Removed'} {row.repo}")
             self.reload()
 
         self.runner.call(lambda: self.service.unwatch_release(row.repo), done, self._edit_failed)

@@ -19,12 +19,13 @@ from overpkg.core.models import (
     MigrationState,
     Op,
     Release,
+    ReleaseAsset,
     Scope,
     Step,
     WatchedRepo,
 )
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _STEP_KEYS: frozenset[str] = frozenset(
     {"manager", "op", "name", "version", "scope", "needs_root", "reversible"}
@@ -158,6 +159,13 @@ def _to_v6(conn: sqlite3.Connection) -> None:
     )
 
 
+def _to_v7(conn: sqlite3.Connection) -> None:
+    """Repositories found by detection are on the list by default and can be ignored."""
+    conn.execute("ALTER TABLE watched_repos ADD COLUMN auto INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE watched_repos ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0")
+    conn.execute("DELETE FROM release_cache")  # fetched before assets were kept
+
+
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _to_v1,
     _to_v2,
@@ -165,6 +173,7 @@ _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _to_v4,
     _to_v5,
     _to_v6,
+    _to_v7,
 )
 
 
@@ -494,15 +503,17 @@ def journal_list(conn: sqlite3.Connection, limit: int = 50) -> list[JournalEntry
 
 # --- GitHub release watch list ---------------------------------------------------------
 
-type _WatchRow = tuple[str, str, str | None, str | None, str | None, str | None, str | None, int]
+type _WatchRow = tuple[
+    str, str, str | None, str | None, str | None, str | None, str | None, int, int, int
+]
 
 
 def watch_put(conn: sqlite3.Connection, watch: WatchedRepo) -> None:
     """Add `watch`, replacing an existing entry for the same repository."""
     conn.execute(
         "INSERT OR REPLACE INTO watched_repos("
-        "repo, name, version, seen, manager, package, path, prereleases) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "repo, name, version, seen, manager, package, path, prereleases, auto, ignored) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             watch.repo,
             watch.name,
@@ -512,25 +523,36 @@ def watch_put(conn: sqlite3.Connection, watch: WatchedRepo) -> None:
             watch.package,
             None if watch.path is None else str(watch.path),
             int(watch.prereleases),
+            int(watch.auto),
+            int(watch.ignored),
         ),
     )
     conn.commit()
 
 
 def watch_list(conn: sqlite3.Connection) -> list[WatchedRepo]:
-    """Every watched repository, by name."""
+    """Every repository on the list, ignored ones included, by name."""
     rows = cast(
         list[_WatchRow],
         conn.execute(
-            "SELECT repo, name, version, seen, manager, package, path, prereleases "
-            "FROM watched_repos ORDER BY name COLLATE NOCASE, repo COLLATE NOCASE"
+            "SELECT repo, name, version, seen, manager, package, path, prereleases, "
+            "auto, ignored FROM watched_repos ORDER BY name COLLATE NOCASE, repo COLLATE NOCASE"
         ).fetchall(),
     )
     return [
         WatchedRepo(
-            repo, name, version, seen, manager, package, Path(path) if path else None, bool(pre)
+            repo,
+            name,
+            version,
+            seen,
+            manager,
+            package,
+            Path(path) if path else None,
+            bool(pre),
+            bool(auto),
+            bool(ignored),
         )
-        for repo, name, version, seen, manager, package, path, pre in rows
+        for repo, name, version, seen, manager, package, path, pre, auto, ignored in rows
     ]
 
 
@@ -568,6 +590,11 @@ def release_cache_get(conn: sqlite3.Connection, repo: str) -> tuple[datetime, li
         return None
     try:
         items = cast(list[dict[str, Any]], json.loads(row[1]))
-        return datetime.fromisoformat(row[0]), [Release(**item) for item in items]
-    except (ValueError, TypeError):
+        return datetime.fromisoformat(row[0]), [_release(item) for item in items]
+    except (ValueError, TypeError, KeyError):
         return None  # only a cache: fetch again
+
+
+def _release(item: dict[str, Any]) -> Release:
+    assets = cast(list[dict[str, Any]], item.pop("assets"))
+    return Release(**item, assets=tuple(ReleaseAsset(**a) for a in assets))
