@@ -25,11 +25,17 @@ from overpkg.core.models import (
     OutdatedReport,
     PathResolution,
     Plan,
+    Release,
+    ReleaseReport,
+    ReleaseStatus,
+    ReleaseUpdate,
+    ReleaseUpdateResult,
     Scope,
     SimResult,
     Step,
     StepResult,
     Update,
+    WatchedRepo,
 )
 from overpkg.core.service import Service
 
@@ -291,6 +297,7 @@ class FakeService:
     outdated_result: OutdatedReport = field(default_factory=lambda: sample_outdated())
     dupes_result: list[PathResolution] = field(default_factory=lambda: sample_dupes())
     journal_result: list[JournalEntry] = field(default_factory=lambda: sample_journal())
+    releases_result: ReleaseReport = field(default_factory=lambda: sample_releases())
     available: tuple[str, ...] = ("apt", "cargo", "npm")
     on_event: EventSink = null_sink
     calls: list[tuple[str, object]] = field(default_factory=list)
@@ -299,6 +306,9 @@ class FakeService:
     fail_journal: Exception | None = None
     fail_migrate: Exception | None = None
     fail_rollback: Exception | None = None
+    fail_releases: Exception | None = None
+    fail_watch: Exception | None = None
+    fail_update: str = ""  # error reported for every release update
     # method name -> event: that method waits until the event is set (works from any
     # thread, so GUI tests can hold a call running on the worker loop).
     holds: dict[str, threading.Event] = field(default_factory=dict)
@@ -412,6 +422,65 @@ class FakeService:
             raise self.fail_journal
         return self.journal_result[:limit]
 
+    async def releases(
+        self, inventory: Inventory | None = None, *, refresh: bool = False
+    ) -> ReleaseReport:
+        self.calls.append(("releases", refresh))
+        await self._hold("releases")
+        if self.fail_releases is not None:
+            raise self.fail_releases
+        return self.releases_result
+
+    async def watch_release(
+        self,
+        repo: str,
+        *,
+        version: str | None = None,
+        prereleases: bool = False,
+        inventory: Inventory | None = None,
+    ) -> ReleaseStatus:
+        self.calls.append(("watch_release", (repo, version, prereleases)))
+        if self.fail_watch is not None:
+            raise self.fail_watch
+        status = release_status(repo, version, ["v1.0"])
+        self.releases_result = replace(
+            self.releases_result,
+            statuses=(*self.releases_result.statuses, status),
+            ignored=tuple(w for w in self.releases_result.ignored if w.repo != repo),
+        )
+        return status
+
+    async def update_releases(self, updates: Sequence[ReleaseUpdate]) -> list[ReleaseUpdateResult]:
+        self.calls.append(("update_releases", [u.repo for u in updates]))
+        results: list[ReleaseUpdateResult] = []
+        for u in updates:
+            self.on_event(Event("step-start", "github", f"update {u.name} to {u.tag}"))
+            await self._hold("update_releases")
+            results.append(ReleaseUpdateResult(u, self.fail_update))
+            self.on_event(Event("step-done", "github", self.fail_update or "ok"))
+            if not self.fail_update:
+                await self.set_release_version(u.repo, u.tag)
+        return results
+
+    def unwatch_release(self, repo: str) -> None:
+        self.calls.append(("unwatch_release", repo))
+        self.releases_result = replace(
+            self.releases_result,
+            statuses=tuple(s for s in self.releases_result.statuses if s.watch.repo != repo),
+        )
+
+    async def set_release_version(
+        self, repo: str, version: str | None = None, inventory: Inventory | None = None
+    ) -> ReleaseStatus:
+        self.calls.append(("set_release_version", (repo, version)))
+        old = next(s for s in self.releases_result.statuses if s.watch.repo == repo)
+        new = replace(old, installed=version or old.releases[0].tag, new=(), update=None)
+        self.releases_result = replace(
+            self.releases_result,
+            statuses=tuple(new if s is old else s for s in self.releases_result.statuses),
+        )
+        return new
+
     def called(self) -> list[str]:
         """Method names in call order."""
         return [name for name, _ in self.calls]
@@ -469,3 +538,54 @@ def sample_journal() -> list[JournalEntry]:
         journal_entry(2, "fd", "apt", "cargo", "done"),
         journal_entry(1, "bat", "apt", "cargo", "rolled-back"),
     ]
+
+
+def release(tag: str, body: str = "", *, published: str = "2026-12-01T10:00:00Z") -> Release:
+    return Release(tag, tag, body, published, False, f"https://github.com/o/r/releases/tag/{tag}")
+
+
+def release_status(
+    repo: str, installed: str | None, tags: list[str], new: int = 0, *, live: bool = False
+) -> ReleaseStatus:
+    """A status whose newest `new` of `tags` count as new; every body names its tag."""
+    releases = tuple(release(t, f"## Changes\n\nNotes for {t}") for t in tags)
+    name = repo.rpartition("/")[2]
+    watch = WatchedRepo(
+        repo,
+        name,
+        installed,
+        tags[0] if tags else None,
+        "apt" if live else None,
+        name if live else None,
+    )
+    return ReleaseStatus(
+        watch, installed, releases, releases[:new], checked="2026-12-29T10:00:00+00:00", live=live
+    )
+
+
+def release_update(status: ReleaseStatus, *, root: bool = False) -> ReleaseUpdate:
+    assert status.latest is not None
+    return ReleaseUpdate(
+        status.watch.repo,
+        status.watch.name,
+        status.installed,
+        status.latest.tag,
+        "file",
+        ("download it", "replace the old one"),
+        ("careful",),
+        needs_root=root,
+    )
+
+
+def sample_releases() -> ReleaseReport:
+    """fd is up to date, cli can be updated, fzf is outdated but blocked, bat is ignored."""
+    cli = release_status("cli/cli", "2.80.0", ["v2.82.0", "v2.81.0", "v2.80.0"], new=2)
+    fzf = release_status("junegunn/fzf", "0.75.0", ["v0.76.0", "v0.75.0"], new=1)
+    return ReleaseReport(
+        (
+            release_status("sharkdp/fd", "10.0.0", ["v10.0.0"], live=True),
+            replace(cli, update=release_update(cli)),
+            replace(fzf, blocked="v0.76.0 has no program for this system"),
+        ),
+        ignored=(WatchedRepo("sharkdp/bat", "bat", "0.25", manager="apt", package="bat"),),
+    )

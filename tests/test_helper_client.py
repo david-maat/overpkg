@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import sys
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import cast
 
 import pytest
 
-from overpkg.core.adapter import RootExecutor
+from overpkg.core.adapter import FileInstall, RootExecutor, RootInstaller
+from overpkg.core.binaryinfo import file_identity
 from overpkg.core.models import Op, Scope, Step, StepResult
 from overpkg.helper import client as client_mod
 from overpkg.helper import wire
@@ -23,6 +26,7 @@ from overpkg.helper.client import (
     Launcher,
     _SubprocessHelper,
     helper_argv,
+    spawn_script,
     spawn_subprocess,
 )
 from overpkg.helper.trust import UntrustedHelperError
@@ -829,3 +833,76 @@ def test_client_gives_the_helper_time_to_stop_its_own_children() -> None:
     from overpkg.helper.client import helper_stop_seconds
 
     assert helper_stop_seconds() > 2 * TERMINATE_GRACE_SECONDS
+
+
+async def test_release_install_uses_isolated_helper(tmp_path: Path) -> None:
+    assert isinstance(HelperClient(), RootInstaller)
+    spawned: list[list[str]] = []
+    verified: list[str] = []
+
+    async def spawn(argv: Sequence[str]) -> HelperProcess:
+        spawned.append(list(argv))
+        # Exercise the install subcommand without sudo, using a local test fixture only.
+        return await spawn_script(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from overpkg.helper import install; "
+                "raise SystemExit(install.run(sys.argv[1:], {}))",
+                *argv[6:],
+            ]
+        )
+
+    client = HelperClient("sudo", noninteractive=True, spawn_script=spawn, verify=verified.append)
+    old, new = tmp_path / "tool", tmp_path / "new"
+    old.write_text("old")
+    old.chmod(0o755)
+    new.write_text("new")
+    lines: list[str] = []
+    sha256 = hashlib.sha256(b"new").hexdigest()
+    identity = file_identity(old.stat())
+    result = await client.install_files(
+        [FileInstall(new, "0" * 64, old, old, identity)], lines.append
+    )
+    assert result.returncode == 1 and "nothing was installed" in lines[0]
+    assert result.stderr == lines[0] and old.read_text() == "old"
+    result = await client.install_files(
+        [FileInstall(new, sha256, old, old, identity)], lines.append
+    )
+    assert result.returncode == 0 and old.read_text() == "new"
+    assert verified == [sys.executable, sys.executable]
+    assert spawned[0][:7] == [
+        "sudo",
+        "-n",
+        sys.executable,
+        "-I",
+        "-m",
+        "overpkg.helper",
+        "install-files",
+    ]
+
+
+async def test_release_installs_refuse_untrusted_helper(tmp_path: Path) -> None:
+    async def spawn(_argv: Sequence[str]) -> HelperProcess:
+        pytest.fail("untrusted helper must not spawn")
+
+    def refuse(_python: str) -> None:
+        raise UntrustedHelperError("untrusted test install")
+
+    client = HelperClient("pkexec", spawn_script=spawn, verify=refuse)
+    path = tmp_path / "file"
+    with pytest.raises(UntrustedHelperError):
+        await client.install_deb(path, "0" * 64, lambda _l: None)
+    with pytest.raises(UntrustedHelperError):
+        await client.install_files(
+            [FileInstall(path, "0" * 64, path, path, "1:2:3")], lambda _l: None
+        )
+
+
+async def test_cancelled_authorization_of_an_install_script(tmp_path: Path) -> None:
+    async def spawn(_argv: Sequence[str]) -> HelperProcess:
+        return await spawn_script(["/bin/sh", "-c", "exit 126"])
+
+    client = HelperClient("pkexec", spawn_script=spawn)
+    result = await client.install_deb(tmp_path / "x.deb", "0" * 64, lambda _l: None)
+    assert (result.returncode, result.stderr) == (126, "authorization failed or was cancelled")

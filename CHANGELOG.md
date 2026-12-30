@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- GitHub releases: a Releases page in the GUI, a Releases tab in the TUI and `overpkg releases`
+  (`list`, `log`, `update`, `add`, `set`, `remove`). They follow software installed from GitHub,
+  show the changelogs of every release newer than the installed version, and install the latest
+  release the way the current copy was installed.
+- Software installed from GitHub releases is found by itself: `.deb` files outside any apt
+  repository, pipx/uv/cargo installs from GitHub URLs, Go binaries, AppImages and well-known
+  tools in the usual binary folders. What a package manager keeps up to date is left out.
+
+### Fixed
+
+- GUI: the result of an operation that finished instantly could overtake its last progress
+  lines, which were then missing from the log.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

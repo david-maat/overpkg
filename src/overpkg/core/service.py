@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from overpkg.core import migration, pathres, registry
+from overpkg.core import detect, migration, pathres, registry, release_update, releases
 from overpkg.core.adapter import Adapter, PartialFailure, RootExecutor, Runner, Unsupported
 from overpkg.core.events import Event, EventSink, null_sink
 from overpkg.core.models import (
@@ -25,6 +25,11 @@ from overpkg.core.models import (
     OutdatedReport,
     PathResolution,
     Plan,
+    ReleaseCandidate,
+    ReleaseReport,
+    ReleaseStatus,
+    ReleaseUpdate,
+    ReleaseUpdateResult,
     Scope,
     SimResult,
     Step,
@@ -232,12 +237,8 @@ class Service:
         root steps are emitted together as results arrive. Returns a non-empty list whose
         last element is the first failure, if any.
         """
-        if self.root is None:
-            from overpkg.helper.client import HelperClient
-
-            self.root = HelperClient()
         try:
-            got = await self.root.execute(batch)
+            got = await self._root().execute(batch)
         except Exception as exc:
             got = [_failed(batch[0], f"root helper failed: {_describe(exc)}")]
         results: list[StepResult] = []
@@ -256,6 +257,13 @@ class Service:
             self._emit(Event("step-done", step.manager, _outcome(res)))
             results.append(res)
         return results
+
+    def _root(self) -> RootExecutor:
+        if self.root is None:
+            from overpkg.helper.client import HelperClient
+
+            self.root = HelperClient()
+        return self.root
 
     async def _execute_user(self, step: Step) -> StepResult:
         self._emit(Event("step-start", step.manager, _label(step)))
@@ -303,6 +311,115 @@ class Service:
         """The plan() target naming exactly this installed instance (apt `name:arch`,
         flatpak `app/arch/branch`); the plain name for adapters without the hook."""
         return _upgrade_target(self.adapter(pkg.manager), pkg)
+
+    # --- GitHub releases ------------------------------------------------------------------
+
+    async def releases(
+        self, inventory: Inventory | None = None, *, refresh: bool = False
+    ) -> ReleaseReport:
+        """Compare installed software that came from GitHub, and the repositories added by
+        hand, with their releases (cached for an hour unless `refresh`)."""
+        inv = inventory or await self.inventory()
+        found = await detect.detect(inv.packages, self.runner)
+        await asyncio.to_thread(releases.sync, found, inv.failures, self.store_path)
+        report = await releases.check(
+            inv.packages,
+            self.store_path,
+            found,
+            releases.unread_managers(found, inv.failures),
+            refresh=refresh,
+        )
+        return replace(report, failures=(*inv.failures, *found.failures, *report.failures))
+
+    async def update_releases(self, updates: Sequence[ReleaseUpdate]) -> list[ReleaseUpdateResult]:
+        """Install new releases (`ReleaseStatus.update`), one after the other.
+
+        They are independent, so one that fails does not stop the rest. Emits
+        step-start/step-output/step-done events.
+        """
+        results: list[ReleaseUpdateResult] = []
+        for update in updates:
+
+            def on_line(line: str) -> None:
+                self._emit(Event("step-output", "github", line))
+
+            self._emit(Event("step-start", "github", f"update {update.name} to {update.tag}"))
+            error = ""
+            try:
+                if update.installation is not None:
+                    await self._validate_release_installation(update.repo, update.installation)
+                await release_update.install(update, self.runner, self._root, on_line)
+                releases.updated(update, self.store_path)
+            except Exception as exc:
+                error = _describe(exc)
+            self._emit(Event("step-done", "github", f"failed: {error}" if error else "ok"))
+            results.append(ReleaseUpdateResult(update, error))
+        return results
+
+    async def _validate_release_installation(self, repo: str, previous: Installed) -> None:
+        """Check package provenance again after the user has reviewed the update."""
+        inventory = await self.inventory()
+        if previous in inventory.packages and all(
+            f.manager != previous.manager for f in inventory.failures
+        ):
+            if previous.manager == "apt":
+                report = await detect.detect([previous], self.runner, dirs=())
+                current_repo = report.candidates[0].repo if report.candidates else None
+            else:
+                current_repo = await asyncio.to_thread(detect.package_repo, previous)
+            if current_repo is not None and current_repo.lower() == repo.lower():
+                return
+        raise release_update.CannotUpdate(
+            f"could not verify the {previous.manager} installation of {previous.name}; "
+            "check for releases again"
+        )
+
+    async def watch_release(
+        self,
+        repo: str,
+        *,
+        version: str | None = None,
+        prereleases: bool = False,
+        inventory: Inventory | None = None,
+    ) -> ReleaseStatus:
+        """Add a GitHub repository ("owner/name" or a URL) that detection does not find, change
+        its entry, or bring an ignored one back. Raises ValueError when GitHub does not know it."""
+        repo = releases.parse_repo(repo)
+        inv = inventory or await self.inventory()
+        found = await detect.detect(inv.packages, self.runner)
+        match: ReleaseCandidate | None = next(
+            (c for c in found.candidates if c.repo.lower() == repo.lower()), None
+        )
+        return await releases.watch(
+            repo,
+            match,
+            inv.packages,
+            self.store_path,
+            releases.unread_managers(found, inv.failures),
+            version=version,
+            prereleases=prereleases,
+        )
+
+    def unwatch_release(self, repo: str) -> None:
+        """Take a repository off the list; one that detection finds is ignored from now on.
+        Raises ValueError when it is not on the list."""
+        releases.unwatch(repo, self.store_path)
+
+    async def set_release_version(
+        self, repo: str, version: str | None = None, inventory: Inventory | None = None
+    ) -> ReleaseStatus:
+        """Record the installed version of a repository on the list (default: its latest
+        release). Raises ValueError when overpkg reads that version itself."""
+        inv = inventory or await self.inventory()
+        found = await detect.detect(inv.packages, self.runner)
+        return await releases.set_version(
+            repo,
+            version,
+            inv.packages,
+            self.store_path,
+            found,
+            releases.unread_managers(found, inv.failures),
+        )
 
     async def _list_one(self, adapter: Adapter) -> list[Installed]:
         self._emit(Event("adapter-start", adapter.id))

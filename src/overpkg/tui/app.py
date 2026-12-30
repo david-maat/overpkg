@@ -1,10 +1,11 @@
 """Main Textual TUI application for overpkg.
 
-Presents four tabs over `ServiceAPI`:
+Presents five tabs over `ServiceAPI`:
 - Packages: filterable inventory across every available package manager.
 - Updates: selectable outdated packages with simulation review, live progress log and upgrades.
 - Duplicates: PATH shadowing tree showing the winning executable and shadowed copies.
 - Migrate: move curated tools between managers and roll back past migrations.
+- Releases: installed software from GitHub, its new releases, changelogs and updates.
 
 Root authentication: before executing a plan that needs root, `overpkg.tui.common.root_gate`
 defaults to `sudo_gate`, which suspends the Textual app (`App.suspend()`) and runs `sudo -v`
@@ -42,6 +43,7 @@ from overpkg.core.models import AdapterFailure, Inventory, PathResolution, Updat
 from overpkg.tui import ServiceFactory
 from overpkg.tui.common import ReviewScreen, ServiceEvent, root_gate, sudo_keepalive
 from overpkg.tui.migrate import MigratePane
+from overpkg.tui.releases import ReleasesPane
 from overpkg.views.plans import (
     OperationGuard,
     PlanRow,
@@ -93,6 +95,7 @@ class OverpkgApp(App[None]):
     #updates-log { height: 10; border: solid $panel; }
     #dupes-tree { height: 1fr; }
     #migrate-pane { height: 1fr; }
+    #releases-pane { height: 1fr; }
     #failures { height: auto; padding: 0 1; background: $warning 20%; color: $warning; }
     """
 
@@ -103,6 +106,7 @@ class OverpkgApp(App[None]):
         Binding("2", "switch_tab('updates')", "Updates"),
         Binding("3", "switch_tab('dupes')", "Duplicates"),
         Binding("4", "switch_tab('migrate')", "Migrate"),
+        Binding("5", "switch_tab('releases')", "Releases"),
         Binding("slash", "focus_filter", "Filter", key_display="/"),
         Binding("u", "upgrade", "Upgrade selected"),
         Binding("space", "toggle_update", "Toggle"),
@@ -159,6 +163,8 @@ class OverpkgApp(App[None]):
                 yield Tree("Duplicates", id="dupes-tree")
             with TabPane("Migrate", id="migrate"):
                 yield MigratePane(self.service, guard=self.operations, id="migrate-pane")
+            with TabPane("Releases", id="releases"):
+                yield ReleasesPane(self.service, guard=self.operations, id="releases-pane")
         yield Static("", id="failures", markup=False)
         yield Footer()
 
@@ -256,7 +262,10 @@ class OverpkgApp(App[None]):
             table.update_cell(row_key, self._check_col, marker)
 
     def action_upgrade(self) -> None:
-        """Start upgrading the currently selected outdated packages."""
+        """Start upgrading the selected outdated packages, or the selected release."""
+        if self.query_one(TabbedContent).active == "releases":
+            self.query_one(ReleasesPane).action_update()
+            return
         selected = [c.update for k, c in self._updates_by_key.items() if k in self._selected_keys]
         if not selected:
             self.notify("Select updates first (space)")
@@ -286,12 +295,24 @@ class OverpkgApp(App[None]):
         """Refresh every tab after a migration or rollback call completes."""
         self._load_all()
 
+    def on_releases_pane_failed(self, message: ReleasesPane.Failed) -> None:
+        """Notify about repositories that could not be checked."""
+        for failure in message.failures:
+            self.notify(f"{failure.manager}: {failure.error}", severity="warning")
+
+    def on_releases_pane_updated(self, _message: ReleasesPane.Updated) -> None:
+        """Refresh every tab after new releases were installed."""
+        self._load_all()
+
     def _dispatch_event(self, event: Event, operation: str | None = None) -> None:
         """Route progress events to the log of the operation that emitted them."""
         if not self.is_running:
             return
         if operation in ("migrate", "undo"):
             self.query_one(MigratePane).write_event(event)
+        elif operation == "release update":
+            if event.kind != "step-done":
+                self.query_one(ReleasesPane).show_progress(event.detail)
         else:
             self.query_one("#updates-log", Log).write_line(event_line(event))
 
@@ -317,6 +338,7 @@ class OverpkgApp(App[None]):
 
             self.query_one(MigratePane).load(inv, available)
             self._show_failures(_dedupe_failures(inv.failures, outdated.failures))
+            self.query_one(ReleasesPane).load(inv)
         except Exception as exc:
             self.notify(describe_error(exc), severity="error")
         finally:

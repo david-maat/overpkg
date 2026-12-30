@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from typing import Any
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 
 from overpkg.core.events import Event
 
@@ -39,7 +39,9 @@ class AsyncRunner(QObject):
         self._pending: set[Future[Any]] = set()
         self._pending_lock = threading.Lock()
         self._shut_down = False
-        self._finished.connect(self._deliver)
+        # Always queued: work that finishes before `submit` attaches its callback reports from
+        # the GUI thread, and a direct call would overtake events still in the queue.
+        self._finished.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
 
     def submit(
         self,

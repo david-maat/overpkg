@@ -19,6 +19,10 @@ from overpkg.core.models import (
     OutdatedReport,
     PathResolution,
     Plan,
+    ReleaseReport,
+    ReleaseStatus,
+    ReleaseUpdate,
+    ReleaseUpdateResult,
     Update,
 )
 
@@ -39,3 +43,21 @@ class ServiceAPI(Protocol):
     async def migrate(self, mplan: MigrationPlan) -> MigrationResult: ...
     async def rollback(self, journal_id: int) -> MigrationResult: ...
     def journal(self, limit: int = 50) -> list[JournalEntry]: ...
+    async def releases(
+        self, inventory: Inventory | None = None, *, refresh: bool = False
+    ) -> ReleaseReport: ...
+    async def update_releases(
+        self, updates: Sequence[ReleaseUpdate]
+    ) -> list[ReleaseUpdateResult]: ...
+    async def watch_release(
+        self,
+        repo: str,
+        *,
+        version: str | None = None,
+        prereleases: bool = False,
+        inventory: Inventory | None = None,
+    ) -> ReleaseStatus: ...
+    def unwatch_release(self, repo: str) -> None: ...
+    async def set_release_version(
+        self, repo: str, version: str | None = None, inventory: Inventory | None = None
+    ) -> ReleaseStatus: ...

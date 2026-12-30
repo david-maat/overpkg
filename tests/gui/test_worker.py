@@ -5,6 +5,8 @@ import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
 
+from concurrent.futures import wait
+
 from overpkg.core.events import Event
 from overpkg.gui.worker import AsyncRunner, EventBridge
 
@@ -71,3 +73,28 @@ def test_shutdown_cancels_tasks_runs_finally_and_closes_loop():
 
     with pytest.raises(RuntimeError, match="runner is shut down"):
         runner.submit(long_work, delivered.append)
+
+
+def test_result_never_overtakes_events_when_work_finishes_instantly(qtbot, monkeypatch):
+    real = asyncio.run_coroutine_threadsafe
+
+    def finished(coro, loop):
+        future = real(coro, loop)
+        wait([future])  # done before `submit` can attach its callback
+        return future
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", finished)
+    runner = AsyncRunner()
+    bridge = EventBridge()
+    order: list[str] = []
+    bridge.received.connect(lambda ev: order.append(ev.kind))
+
+    async def work() -> None:
+        bridge(Event("step-start", "apt"))
+
+    runner.submit(work, lambda _r: order.append("done"))
+    assert order == []
+    qtbot.waitUntil(lambda: "done" in order, timeout=3000)
+    assert order == ["step-start", "done"]
+    monkeypatch.undo()
+    runner.shutdown()

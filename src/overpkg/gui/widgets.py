@@ -567,6 +567,7 @@ class Sidebar(QFrame):
         ("updates", "Updates", "up"),
         ("duplicates", "Duplicates", "copy"),
         ("migrate", "Migrate", "swap"),
+        ("releases", "Releases", "tag"),
     )
 
     def __init__(self, parent: QWidget | None = None) -> None:

@@ -88,6 +88,7 @@ def test_initial_load_populates_tabs_and_status(make_window):
         "updates_page",
         "duplicates_page",
         "migrate_tab",
+        "releases_page",
         "settings_page",
     ]
     assert window.current_page() == "installed"
@@ -364,7 +365,11 @@ def test_operation_guard_blocks_double_upgrade(qtbot, make_window):
         hold.set()
 
     qtbot.waitUntil(
-        lambda: window.last_report is not None and not window.operations.busy,
+        lambda: (
+            window.last_report is not None
+            and not window.operations.busy
+            and window.pages.isEnabled()  # the refresh after an upgrade disables every page
+        ),
         timeout=3000,
     )
     assert fake.called().count("plan_upgrades") == 1
@@ -392,7 +397,11 @@ def test_operation_guard_blocks_migrate_during_upgrade(qtbot, make_window):
         hold.set()
 
     qtbot.waitUntil(
-        lambda: window.last_report is not None and not window.operations.busy,
+        lambda: (
+            window.last_report is not None
+            and not window.operations.busy
+            and window.pages.isEnabled()  # the refresh after an upgrade disables every page
+        ),
         timeout=3000,
     )
     assert window.migrate_tab.plan_button.isEnabled()

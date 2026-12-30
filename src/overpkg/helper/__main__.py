@@ -7,6 +7,7 @@ using built-in adapters only (never entry points or user plugins).
 
 Reads one versioned JSON request from stdin, re-validates every step before executing
 anything, executes steps sequentially, and writes JSON-line events to stdout.
+The release install subcommands use the same entry point and stream installer output.
 """
 
 from __future__ import annotations
@@ -27,10 +28,10 @@ from overpkg.core.adapters.flatpak import FlatpakAdapter
 from overpkg.core.adapters.snap import SnapAdapter
 from overpkg.core.models import Scope, Step, StepResult
 from overpkg.core.runner import CommandFailed, SubprocessRunner
-from overpkg.helper import wire
+from overpkg.helper import install, wire
 
 HELPER_ENV: dict[str, str] = {
-    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin:/run/current-system/sw/sbin",
     "LC_ALL": "C.UTF-8",
     "LANG": "C.UTF-8",
     "DEBIAN_FRONTEND": "noninteractive",
@@ -232,6 +233,7 @@ def _read_bounded(stream: BinaryIO, limit: int) -> bytes:
 
 def main(
     *,
+    args: Sequence[str] = (),
     stdin: BinaryIO | None = None,
     stdout: TextIO | None = None,
     geteuid: Callable[[], int] = os.geteuid,
@@ -255,6 +257,8 @@ def main(
         return 2
 
     _harden()
+    if args:
+        return install.run(args, HELPER_ENV)
 
     raw = _read_bounded(in_stream, wire.MAX_REQUEST_BYTES + 1)
     try:
@@ -267,4 +271,4 @@ def main(
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(args=sys.argv[1:]))

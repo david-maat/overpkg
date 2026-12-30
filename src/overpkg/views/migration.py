@@ -7,7 +7,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from overpkg.core.identity import load_curated
+from overpkg.core.identity import META_KEYS, load_curated
 from overpkg.core.models import (
     Installed,
     JournalEntry,
@@ -19,9 +19,6 @@ from overpkg.views.plans import PlanRow, StepRow, plan_text, report_summary
 
 # Journal states `Service.rollback` accepts; "planned" never started, "rolled-back" is final.
 UNDOABLE_STATES = frozenset({"done", "running", "failed"})
-
-# Keys of a curated identity entry that are not manager ids.
-_NON_MANAGER_KEYS = frozenset({"binaries", "smoke"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +50,7 @@ def migration_candidates(
     pkgs = list(packages)
     out: list[MigrateCandidate] = []
     for tool, entry in sorted(entries.items()):
-        names = {k: v for k, v in entry.items() if k not in _NON_MANAGER_KEYS}
+        names = {k: v for k, v in entry.items() if k not in META_KEYS}
         found = [p for p in pkgs if names.get(p.manager) == p.name]
         if len(found) != 1:
             continue

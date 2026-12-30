@@ -2,7 +2,7 @@
 
 A fixed sidebar (brand, machine card, workspace navigation, Settings) switches a
 `QStackedWidget` of pages: Installed, Updates, Duplicates, Migrate
-(`overpkg.gui.migrate.MigrateTab`) and Settings. The look comes from `overpkg.gui.theme`.
+(`overpkg.gui.migrate.MigrateTab`), Releases and Settings. The look comes from `overpkg.gui.theme`.
 
 All `ServiceAPI` work runs off the Qt main thread through `AsyncRunner` (see
 `overpkg.gui.worker`), and progress events arrive on the GUI thread via `EventBridge`.
@@ -27,6 +27,8 @@ from overpkg.core.models import (
     OutdatedReport,
     PathResolution,
     Plan,
+    ReleaseUpdate,
+    ReleaseUpdateResult,
     Update,
 )
 from overpkg.gui import ServiceFactory
@@ -35,6 +37,7 @@ from overpkg.gui.migrate import MigrateTab
 from overpkg.gui.models import RowFilterProxy, RowTableModel
 from overpkg.gui.pages.duplicates import DuplicatesPage
 from overpkg.gui.pages.installed import InstalledPage, InstalledRow, build_installed_rows
+from overpkg.gui.pages.releases import ReleasesPage
 from overpkg.gui.pages.settings import SettingsPage, app_settings
 from overpkg.gui.pages.updates import UpdatesPage
 from overpkg.gui.theme import resolve_theme, sans_font, stylesheet, theme_manager
@@ -52,6 +55,7 @@ from overpkg.views.plans import (
     result_rows,
     upgrade_review_text,
 )
+from overpkg.views.releases import update_summary, update_text, update_title
 from overpkg.views.rows import DupeRow, PackageRow
 from overpkg.views.service import ServiceAPI
 
@@ -96,7 +100,7 @@ def _result_line(row: ResultRow) -> str:
     return f"{row.index}. [{row.status}] {row.op} {row.name} ({row.manager}){detail}"
 
 
-PAGE_KEYS = ("installed", "updates", "duplicates", "migrate", "settings")
+PAGE_KEYS = ("installed", "updates", "duplicates", "migrate", "releases", "settings")
 
 
 class MainWindow(QMainWindow):
@@ -121,6 +125,8 @@ class MainWindow(QMainWindow):
         self.bridge.received.connect(self._on_event)
 
         self.failures: list[AdapterFailure] = []
+        self._package_failures: list[AdapterFailure] = []
+        self._release_failures: list[AdapterFailure] = []
         self.last_error: BaseException | None = None
         self.last_report: ExecutionReport | None = None
         self.progress: ProgressDialog | None = None
@@ -147,12 +153,15 @@ class MainWindow(QMainWindow):
         self.duplicates_page.setObjectName("duplicates_page")
         self.migrate_tab = MigrateTab(self.service, self.runner, self, guard=self.operations)
         self.migrate_tab.setObjectName("migrate_tab")
+        self.releases_page = ReleasesPage(self.service, self.runner, self)
+        self.releases_page.setObjectName("releases_page")
 
         self._pages: dict[str, QWidget] = {
             "installed": self.installed_page,
             "updates": self.updates_page,
             "duplicates": self.duplicates_page,
             "migrate": self.migrate_tab,
+            "releases": self.releases_page,
             "settings": self.settings_page,
         }
         for key in PAGE_KEYS:
@@ -223,6 +232,12 @@ class MainWindow(QMainWindow):
         self.duplicates_page.migrate_requested.connect(self._start_migration)
         self.migrate_tab.status_message.connect(self._show_outcome)
         self.migrate_tab.changed.connect(self.refresh)
+        self.releases_page.status_message.connect(self._show_outcome)
+        self.releases_page.update_requested.connect(self.update_releases)
+        self.releases_page.counted.connect(
+            lambda n: self.sidebar.set_count("releases", n, accent=True)
+        )
+        self.releases_page.checked.connect(self._on_releases_checked)
         self.settings_page.theme_changed.connect(self._apply_theme)
         self.settings_page.density_changed.connect(theme_manager().set_compact)
 
@@ -255,6 +270,7 @@ class MainWindow(QMainWindow):
         if not isValid(self):
             return
         self.updates_page.set_busy(self.operations.busy, self.operations.reason)
+        self.releases_page.set_busy(self.operations.busy, self.operations.reason)
         if self._close_pending and not self.operations.busy:
             self._close_pending = False
             QTimer.singleShot(0, self.close)
@@ -311,13 +327,30 @@ class MainWindow(QMainWindow):
             self.sidebar.set_count("updates", len(choices), accent=True)
             self.sidebar.set_count("duplicates", len(dupes))
 
-            self.failures = _dedupe_failures(snap.inventory.failures, snap.outdated.failures)
-            status = _status_text(len(packages), len(choices), self.failures)
-            if self._result_note:
-                status = f"{self._result_note} — {status}"
-            self.statusBar().showMessage(status)
+            self._package_failures = _dedupe_failures(
+                snap.inventory.failures, snap.outdated.failures
+            )
+            self._release_failures = []
+            self._show_status()
+            self.releases_page.load(snap.inventory)
         finally:
             self._end_refresh()
+
+    def _show_status(self) -> None:
+        """Summarize the last refresh, after the last operation's outcome if there is one."""
+        self.failures = _dedupe_failures(self._package_failures, self._release_failures)
+        status = _status_text(
+            self.packages_model.rowCount(), self.updates_model.rowCount(), self.failures
+        )
+        if self._result_note:
+            status = f"{self._result_note} — {status}"
+        self.statusBar().showMessage(status)
+
+    def _on_releases_checked(self, failures: Sequence[AdapterFailure]) -> None:
+        """Releases load after the packages; add their failures to the status."""
+        if list(failures) != self._release_failures:
+            self._release_failures = list(failures)
+            self._show_status()
 
     def _on_refresh_error(self, exc: BaseException, generation: int) -> None:
         try:
@@ -414,6 +447,44 @@ class MainWindow(QMainWindow):
             if self.progress is not None:
                 self.progress.finish(message)
             self._show_outcome(message)
+        finally:
+            self.operations.release(token)
+
+    # --- GitHub releases ------------------------------------------------------------------
+
+    def update_releases(self, updates: Sequence[ReleaseUpdate]) -> None:
+        """Confirm and install new releases."""
+        token = self.operations.acquire("release update")
+        if token is None:
+            self.statusBar().showMessage(self.operations.reason)
+            return
+        submitted = False
+        try:
+            title = update_title(updates)
+            if not self.confirm(self, title, update_text(updates), True):
+                self.statusBar().showMessage("Update cancelled")
+                return
+            self._result_note = ""
+            self.progress = ProgressDialog(title, self)
+            self.progress.show()
+            self.statusBar().showMessage(f"{title}…")
+            self.runner.submit(
+                lambda: self.service.update_releases(updates),
+                lambda results: self._on_releases_updated(results, token),
+                lambda exc: self._on_execute_error(exc, token),
+            )
+            submitted = True
+        finally:
+            if not submitted:
+                self.operations.release(token)
+
+    def _on_releases_updated(self, results: Sequence[ReleaseUpdateResult], token: int) -> None:
+        try:
+            summary = update_summary(results)
+            if self.progress is not None:
+                self.progress.finish(summary)
+            self._show_outcome(summary)
+            self.refresh()
         finally:
             self.operations.release(token)
 
