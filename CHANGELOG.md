@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Watch GitHub repositories for new releases: a Releases page in the GUI, a Releases tab in
+  the TUI and `overpkg releases` (`detect`, `add`, `list`, `log`, `set`, `remove`). Each shows
+  the changelogs of every release newer than the installed version.
+- Detection of software installed from GitHub releases: `.deb` files outside any apt
+  repository, pipx/uv/cargo installs from GitHub URLs, mise GitHub tools, Go binaries,
+  AppImages and well-known tools in the usual binary folders.
+
+### Fixed
+
+- GUI: the result of an operation that finished instantly could overtake its last progress
+  lines, which were then missing from the log.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

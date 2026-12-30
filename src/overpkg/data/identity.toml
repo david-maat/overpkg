@@ -5,6 +5,7 @@
 #   smoke     a harmless argv that must exit 0 once the tool is installed
 #   smoke_by  optional per-manager smoke argv, for managers that rename the command
 #             (Debian ships fd as `fdfind` and bat as `batcat`)
+#   github    optional "owner/repo" that publishes the tool's GitHub releases
 #   <manager> = "<native package name>" for every manager id that packages the tool:
 #             apt, cargo, pipx, uv-tool, npm, go (main package import path), mise, snap, flatpak
 #
@@ -14,6 +15,7 @@
 
 [tool.ripgrep]
 binaries = ["rg"]
+github = "BurntSushi/ripgrep"
 smoke = ["rg", "--version"]
 apt = "ripgrep"
 cargo = "ripgrep"
@@ -21,6 +23,7 @@ mise = "ripgrep"
 
 [tool.fd]
 binaries = ["fd", "fdfind"]
+github = "sharkdp/fd"
 smoke = ["fd", "--version"]
 smoke_by = { apt = ["fdfind", "--version"] }
 apt = "fd-find"
@@ -29,6 +32,7 @@ mise = "fd"
 
 [tool.bat]
 binaries = ["bat", "batcat"]
+github = "sharkdp/bat"
 smoke = ["bat", "--version"]
 smoke_by = { apt = ["batcat", "--version"] }
 apt = "bat"
@@ -37,6 +41,7 @@ mise = "bat"
 
 [tool.delta]
 binaries = ["delta"]
+github = "dandavison/delta"
 smoke = ["delta", "--version"]
 apt = "git-delta"
 cargo = "git-delta"
@@ -44,6 +49,7 @@ mise = "delta"
 
 [tool.eza]
 binaries = ["eza"]
+github = "eza-community/eza"
 smoke = ["eza", "--version"]
 apt = "eza"
 cargo = "eza"
@@ -51,6 +57,7 @@ mise = "eza"
 
 [tool.zoxide]
 binaries = ["zoxide"]
+github = "ajeetdsouza/zoxide"
 smoke = ["zoxide", "--version"]
 apt = "zoxide"
 cargo = "zoxide"
@@ -58,6 +65,7 @@ mise = "zoxide"
 
 [tool.hyperfine]
 binaries = ["hyperfine"]
+github = "sharkdp/hyperfine"
 smoke = ["hyperfine", "--version"]
 apt = "hyperfine"
 cargo = "hyperfine"
@@ -65,6 +73,7 @@ mise = "hyperfine"
 
 [tool.just]
 binaries = ["just"]
+github = "casey/just"
 smoke = ["just", "--version"]
 apt = "just"
 cargo = "just"
@@ -72,17 +81,20 @@ mise = "just"
 
 [tool.tokei]
 binaries = ["tokei"]
+github = "XAMPPRocky/tokei"
 smoke = ["tokei", "--version"]
 cargo = "tokei"
 
 [tool.starship]
 binaries = ["starship"]
+github = "starship/starship"
 smoke = ["starship", "--version"]
 cargo = "starship"
 mise = "starship"
 
 [tool.fzf]
 binaries = ["fzf"]
+github = "junegunn/fzf"
 smoke = ["fzf", "--version"]
 apt = "fzf"
 go = "github.com/junegunn/fzf"
@@ -90,18 +102,21 @@ mise = "fzf"
 
 [tool.jq]
 binaries = ["jq"]
+github = "jqlang/jq"
 smoke = ["jq", "--version"]
 apt = "jq"
 mise = "jq"
 
 [tool.shellcheck]
 binaries = ["shellcheck"]
+github = "koalaman/shellcheck"
 smoke = ["shellcheck", "--version"]
 apt = "shellcheck"
 mise = "shellcheck"
 
 [tool.neovim]
 binaries = ["nvim"]
+github = "neovim/neovim"
 smoke = ["nvim", "--version"]
 apt = "neovim"
 mise = "neovim"
@@ -116,12 +131,14 @@ go = "golang.org/x/tools/gopls"
 
 [tool.lazygit]
 binaries = ["lazygit"]
+github = "jesseduffield/lazygit"
 smoke = ["lazygit", "--version"]
 go = "github.com/jesseduffield/lazygit"
 mise = "lazygit"
 
 [tool.ruff]
 binaries = ["ruff"]
+github = "astral-sh/ruff"
 smoke = ["ruff", "--version"]
 pipx = "ruff"
 uv-tool = "ruff"
@@ -129,6 +146,7 @@ mise = "ruff"
 
 [tool.black]
 binaries = ["black"]
+github = "psf/black"
 smoke = ["black", "--version"]
 apt = "black"
 pipx = "black"
@@ -136,6 +154,7 @@ uv-tool = "black"
 
 [tool.httpie]
 binaries = ["http", "https"]
+github = "httpie/cli"
 smoke = ["http", "--version"]
 apt = "httpie"
 pipx = "httpie"
@@ -143,6 +162,7 @@ uv-tool = "httpie"
 
 [tool.yt-dlp]
 binaries = ["yt-dlp"]
+github = "yt-dlp/yt-dlp"
 smoke = ["yt-dlp", "--version"]
 apt = "yt-dlp"
 pipx = "yt-dlp"
@@ -150,6 +170,7 @@ uv-tool = "yt-dlp"
 
 [tool.pre-commit]
 binaries = ["pre-commit"]
+github = "pre-commit/pre-commit"
 smoke = ["pre-commit", "--version"]
 apt = "pre-commit"
 pipx = "pre-commit"
@@ -157,6 +178,7 @@ uv-tool = "pre-commit"
 
 [tool.poetry]
 binaries = ["poetry"]
+github = "python-poetry/poetry"
 smoke = ["poetry", "--version"]
 apt = "python3-poetry"
 pipx = "poetry"
@@ -164,16 +186,19 @@ uv-tool = "poetry"
 
 [tool.uv]
 binaries = ["uv", "uvx"]
+github = "astral-sh/uv"
 smoke = ["uv", "--version"]
 pipx = "uv"
 mise = "uv"
 
 [tool.typescript]
 binaries = ["tsc", "tsserver"]
+github = "microsoft/TypeScript"
 smoke = ["tsc", "--version"]
 npm = "typescript"
 
 [tool.prettier]
 binaries = ["prettier"]
+github = "prettier/prettier"
 smoke = ["prettier", "--version"]
 npm = "prettier"

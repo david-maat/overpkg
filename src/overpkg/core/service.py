@@ -9,12 +9,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from overpkg.core import migration, pathres, registry
+from overpkg.core import detect, migration, pathres, registry, releases
 from overpkg.core.adapter import Adapter, PartialFailure, RootExecutor, Runner, Unsupported
 from overpkg.core.events import Event, EventSink, null_sink
 from overpkg.core.models import (
     AdapterFailure,
     Cap,
+    DetectionReport,
     ExecutionReport,
     Installed,
     Inventory,
@@ -25,6 +26,9 @@ from overpkg.core.models import (
     OutdatedReport,
     PathResolution,
     Plan,
+    ReleaseCandidate,
+    ReleaseReport,
+    ReleaseStatus,
     Scope,
     SimResult,
     Step,
@@ -303,6 +307,59 @@ class Service:
         """The plan() target naming exactly this installed instance (apt `name:arch`,
         flatpak `app/arch/branch`); the plain name for adapters without the hook."""
         return _upgrade_target(self.adapter(pkg.manager), pkg)
+
+    # --- GitHub releases ------------------------------------------------------------------
+
+    async def detect_releases(self, inventory: Inventory | None = None) -> DetectionReport:
+        """Installed software that came from GitHub releases and is not watched yet."""
+        inv = inventory or await self.inventory()
+        report = await detect.detect(inv.packages, self.runner)
+        return releases.unwatched(report, self.store_path)
+
+    async def releases(
+        self, inventory: Inventory | None = None, *, refresh: bool = False
+    ) -> ReleaseReport:
+        """Compare watched repositories with their GitHub releases (cached for an hour
+        unless `refresh`)."""
+        inv = inventory or await self.inventory()
+        return await releases.check(inv.packages, self.store_path, refresh=refresh)
+
+    async def watch_release(
+        self,
+        repo: str,
+        *,
+        version: str | None = None,
+        prereleases: bool = False,
+        inventory: Inventory | None = None,
+    ) -> ReleaseStatus:
+        """Watch a GitHub repository ("owner/name" or a URL), linked to its installed copy
+        when detection finds one. Raises ValueError when GitHub does not know it."""
+        repo = releases.parse_repo(repo)
+        inv = inventory or await self.inventory()
+        found = (await detect.detect(inv.packages, self.runner)).candidates
+        match: ReleaseCandidate | None = next(
+            (c for c in found if c.repo.lower() == repo.lower()), None
+        )
+        return await releases.watch(
+            repo,
+            match,
+            inv.packages,
+            self.store_path,
+            version=version,
+            prereleases=prereleases,
+        )
+
+    def unwatch_release(self, repo: str) -> None:
+        """Stop watching a repository. Raises ValueError when it is not watched."""
+        releases.unwatch(repo, self.store_path)
+
+    async def set_release_version(
+        self, repo: str, version: str | None = None, inventory: Inventory | None = None
+    ) -> ReleaseStatus:
+        """Record the installed version of a watched repository (default: its latest
+        release). Raises ValueError when overpkg reads that version itself."""
+        inv = inventory or await self.inventory()
+        return await releases.set_version(repo, version, inv.packages, self.store_path)
 
     async def _list_one(self, adapter: Adapter) -> list[Installed]:
         self._emit(Event("adapter-start", adapter.id))

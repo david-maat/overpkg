@@ -1,10 +1,11 @@
 """Main Textual TUI application for overpkg.
 
-Presents four tabs over `ServiceAPI`:
+Presents five tabs over `ServiceAPI`:
 - Packages: filterable inventory across every available package manager.
 - Updates: selectable outdated packages with simulation review, live progress log and upgrades.
 - Duplicates: PATH shadowing tree showing the winning executable and shadowed copies.
 - Migrate: move curated tools between managers and roll back past migrations.
+- Releases: watched GitHub repositories, their new releases and changelogs.
 
 Root authentication: before executing a plan that needs root, `overpkg.tui.common.root_gate`
 defaults to `sudo_gate`, which suspends the Textual app (`App.suspend()`) and runs `sudo -v`
@@ -42,6 +43,7 @@ from overpkg.core.models import AdapterFailure, Inventory, PathResolution, Updat
 from overpkg.tui import ServiceFactory
 from overpkg.tui.common import ReviewScreen, ServiceEvent, root_gate, sudo_keepalive
 from overpkg.tui.migrate import MigratePane
+from overpkg.tui.releases import ReleasesPane
 from overpkg.views.plans import (
     OperationGuard,
     PlanRow,
@@ -93,6 +95,7 @@ class OverpkgApp(App[None]):
     #updates-log { height: 10; border: solid $panel; }
     #dupes-tree { height: 1fr; }
     #migrate-pane { height: 1fr; }
+    #releases-pane { height: 1fr; }
     #failures { height: auto; padding: 0 1; background: $warning 20%; color: $warning; }
     """
 
@@ -103,6 +106,7 @@ class OverpkgApp(App[None]):
         Binding("2", "switch_tab('updates')", "Updates"),
         Binding("3", "switch_tab('dupes')", "Duplicates"),
         Binding("4", "switch_tab('migrate')", "Migrate"),
+        Binding("5", "switch_tab('releases')", "Releases"),
         Binding("slash", "focus_filter", "Filter", key_display="/"),
         Binding("u", "upgrade", "Upgrade selected"),
         Binding("space", "toggle_update", "Toggle"),
@@ -159,6 +163,8 @@ class OverpkgApp(App[None]):
                 yield Tree("Duplicates", id="dupes-tree")
             with TabPane("Migrate", id="migrate"):
                 yield MigratePane(self.service, guard=self.operations, id="migrate-pane")
+            with TabPane("Releases", id="releases"):
+                yield ReleasesPane(self.service, id="releases-pane")
         yield Static("", id="failures", markup=False)
         yield Footer()
 
@@ -286,6 +292,11 @@ class OverpkgApp(App[None]):
         """Refresh every tab after a migration or rollback call completes."""
         self._load_all()
 
+    def on_releases_pane_failed(self, message: ReleasesPane.Failed) -> None:
+        """Notify about repositories that could not be checked."""
+        for failure in message.failures:
+            self.notify(f"{failure.manager}: {failure.error}", severity="warning")
+
     def _dispatch_event(self, event: Event, operation: str | None = None) -> None:
         """Route progress events to the log of the operation that emitted them."""
         if not self.is_running:
@@ -317,6 +328,7 @@ class OverpkgApp(App[None]):
 
             self.query_one(MigratePane).load(inv, available)
             self._show_failures(_dedupe_failures(inv.failures, outdated.failures))
+            self.query_one(ReleasesPane).load(inv)
         except Exception as exc:
             self.notify(describe_error(exc), severity="error")
         finally:

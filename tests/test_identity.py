@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from overpkg.core import identity
+from overpkg.core.github import parse_repo
 from tests.fakes import pkg
 
 MANAGERS = {"apt", "cargo", "pipx", "uv-tool", "npm", "go", "mise", "snap", "flatpak"}
@@ -29,6 +30,12 @@ def test_curated_map_is_sane():
             assert NAME_RE.get(manager, DEFAULT_NAME).match(name), (tool, manager, name)
         for manager, argv in entry.get("smoke_by", {}).items():
             assert manager in names and argv[0] in entry["binaries"], tool
+
+
+def test_curated_github_repositories_are_valid():
+    repos = [e["github"] for e in identity.load_curated().values() if "github" in e]
+    assert len(repos) >= 20
+    assert all(parse_repo(r) == r for r in repos)
 
 
 def test_no_native_name_is_claimed_by_two_tools():

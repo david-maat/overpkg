@@ -13,6 +13,7 @@ from overpkg.core.events import Event, EventSink, null_sink
 from overpkg.core.models import (
     AdapterFailure,
     Cap,
+    DetectionReport,
     Executable,
     ExecutionReport,
     Installed,
@@ -25,11 +26,16 @@ from overpkg.core.models import (
     OutdatedReport,
     PathResolution,
     Plan,
+    Release,
+    ReleaseCandidate,
+    ReleaseReport,
+    ReleaseStatus,
     Scope,
     SimResult,
     Step,
     StepResult,
     Update,
+    WatchedRepo,
 )
 from overpkg.core.service import Service
 
@@ -291,6 +297,8 @@ class FakeService:
     outdated_result: OutdatedReport = field(default_factory=lambda: sample_outdated())
     dupes_result: list[PathResolution] = field(default_factory=lambda: sample_dupes())
     journal_result: list[JournalEntry] = field(default_factory=lambda: sample_journal())
+    releases_result: ReleaseReport = field(default_factory=lambda: sample_releases())
+    detected_result: DetectionReport = field(default_factory=lambda: sample_detected())
     available: tuple[str, ...] = ("apt", "cargo", "npm")
     on_event: EventSink = null_sink
     calls: list[tuple[str, object]] = field(default_factory=list)
@@ -299,6 +307,8 @@ class FakeService:
     fail_journal: Exception | None = None
     fail_migrate: Exception | None = None
     fail_rollback: Exception | None = None
+    fail_releases: Exception | None = None
+    fail_watch: Exception | None = None
     # method name -> event: that method waits until the event is set (works from any
     # thread, so GUI tests can hold a call running on the worker loop).
     holds: dict[str, threading.Event] = field(default_factory=dict)
@@ -412,6 +422,58 @@ class FakeService:
             raise self.fail_journal
         return self.journal_result[:limit]
 
+    async def detect_releases(self, inventory: Inventory | None = None) -> DetectionReport:
+        self.calls.append(("detect_releases", inventory))
+        return self.detected_result
+
+    async def releases(
+        self, inventory: Inventory | None = None, *, refresh: bool = False
+    ) -> ReleaseReport:
+        self.calls.append(("releases", refresh))
+        await self._hold("releases")
+        if self.fail_releases is not None:
+            raise self.fail_releases
+        return self.releases_result
+
+    async def watch_release(
+        self,
+        repo: str,
+        *,
+        version: str | None = None,
+        prereleases: bool = False,
+        inventory: Inventory | None = None,
+    ) -> ReleaseStatus:
+        self.calls.append(("watch_release", (repo, version, prereleases)))
+        if self.fail_watch is not None:
+            raise self.fail_watch
+        status = release_status(repo, version, ["v1.0"])
+        self.releases_result = replace(
+            self.releases_result, statuses=(*self.releases_result.statuses, status)
+        )
+        self.detected_result = DetectionReport(
+            tuple(c for c in self.detected_result.candidates if c.repo != repo)
+        )
+        return status
+
+    def unwatch_release(self, repo: str) -> None:
+        self.calls.append(("unwatch_release", repo))
+        self.releases_result = replace(
+            self.releases_result,
+            statuses=tuple(s for s in self.releases_result.statuses if s.watch.repo != repo),
+        )
+
+    async def set_release_version(
+        self, repo: str, version: str | None = None, inventory: Inventory | None = None
+    ) -> ReleaseStatus:
+        self.calls.append(("set_release_version", (repo, version)))
+        old = next(s for s in self.releases_result.statuses if s.watch.repo == repo)
+        new = replace(old, installed=version or old.releases[0].tag, new=())
+        self.releases_result = replace(
+            self.releases_result,
+            statuses=tuple(new if s is old else s for s in self.releases_result.statuses),
+        )
+        return new
+
     def called(self) -> list[str]:
         """Method names in call order."""
         return [name for name, _ in self.calls]
@@ -469,3 +531,49 @@ def sample_journal() -> list[JournalEntry]:
         journal_entry(2, "fd", "apt", "cargo", "done"),
         journal_entry(1, "bat", "apt", "cargo", "rolled-back"),
     ]
+
+
+def release(tag: str, body: str = "", *, published: str = "2026-12-01T10:00:00Z") -> Release:
+    return Release(tag, tag, body, published, False, f"https://github.com/o/r/releases/tag/{tag}")
+
+
+def release_status(
+    repo: str, installed: str | None, tags: list[str], new: int = 0, *, live: bool = False
+) -> ReleaseStatus:
+    """A status whose newest `new` of `tags` count as new; every body names its tag."""
+    releases = tuple(release(t, f"## Changes\n\nNotes for {t}") for t in tags)
+    name = repo.rpartition("/")[2]
+    watch = WatchedRepo(
+        repo,
+        name,
+        installed,
+        tags[0] if tags else None,
+        "apt" if live else None,
+        name if live else None,
+    )
+    return ReleaseStatus(
+        watch, installed, releases, releases[:new], checked="2026-12-29T10:00:00+00:00", live=live
+    )
+
+
+def sample_releases() -> ReleaseReport:
+    return ReleaseReport(
+        (
+            release_status("sharkdp/fd", "10.0.0", ["v10.0.0"], live=True),
+            release_status("cli/cli", "2.80.0", ["v2.82.0", "v2.81.0", "v2.80.0"], new=2),
+        )
+    )
+
+
+def sample_detected() -> DetectionReport:
+    return DetectionReport(
+        (
+            ReleaseCandidate(
+                "junegunn/fzf",
+                "fzf",
+                "0.75.0",
+                "Go build information",
+                path=Path("/home/user/.local/bin/fzf"),
+            ),
+        )
+    )

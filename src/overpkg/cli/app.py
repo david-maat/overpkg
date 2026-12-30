@@ -167,10 +167,11 @@ def _echo_json(data: object) -> None:
 
 
 def _register_subcommands() -> None:
-    from overpkg.cli import frontends, migrate, upgrade
+    from overpkg.cli import frontends, migrate, releases, upgrade
 
     upgrade.register(app)
     migrate.register(app)
+    releases.register(app)
     frontends.register(app)
 
 

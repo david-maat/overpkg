@@ -528,9 +528,11 @@ QHeaderView::section {{ background: {p.table_header}; color: {p.text_muted}; bor
     font-weight: 500; }}
 QHeaderView::up-arrow, QHeaderView::down-arrow {{ width: 0; height: 0; }}
 QTableCornerButton::section {{ background: {p.table_header}; border: none; }}
-QPlainTextEdit {{ background: {p.surface_sunken}; color: {p.text_body}; border: 1px solid {p.border};
+QPlainTextEdit, QTextBrowser {{ background: {p.surface_sunken}; color: {p.text_body}; border: 1px solid {p.border};
     border-radius: 8px; font-family: {mono}; font-size: 11px; padding: 8px;
     selection-background-color: {p.nav_active}; }}
+QTextBrowser#changelog {{ background: transparent; border: none; padding: 0; font-family: {sans};
+    font-size: 12px; }}
 
 /* --- scrolling --- */
 QScrollArea {{ background: transparent; border: none; }}

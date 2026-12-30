@@ -226,3 +226,78 @@ class MigrationResult:
     report: ExecutionReport
     smoke_ok: bool | None = None  # None when the smoke test did not run
     warnings: tuple[str, ...] = ()  # e.g. the command is no longer found on PATH
+
+
+# --- GitHub releases -------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Release:
+    """One published GitHub release. `body` is the untrusted Markdown changelog."""
+
+    tag: str
+    name: str
+    body: str
+    published: str  # ISO-8601 UTC, "" when GitHub sends none
+    prerelease: bool
+    url: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseCandidate:
+    """Something installed that appears to come from a GitHub repository's releases.
+
+    `manager` and `package` name the owning package; for a file no manager owns they are
+    None and `path` is set. `version` is "" when it cannot be told without running the file.
+    """
+
+    repo: str  # "owner/name"
+    name: str
+    version: str
+    evidence: str  # why it was detected, shown to the user
+    manager: str | None = None
+    package: str | None = None
+    path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WatchedRepo:
+    """A repository on the watch list, as stored."""
+
+    repo: str
+    name: str
+    version: str | None = None  # last known installed version
+    seen: str | None = None  # newest tag when the watch was added, for unknown versions
+    manager: str | None = None  # with `package` or `path`: where to read the live version
+    package: str | None = None
+    path: Path | None = None
+    prereleases: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseStatus:
+    """A watched repository compared with its published releases."""
+
+    watch: WatchedRepo
+    installed: str | None  # None when the installed version is unknown
+    releases: tuple[Release, ...]  # the comparable ones, newest first
+    new: tuple[Release, ...]  # newer than `installed`, or than `watch.seen` if unknown
+    checked: str | None = None  # when GitHub was last asked, ISO-8601 UTC
+    live: bool = False  # `installed` was read from the package or file just now
+    truncated: bool = False  # older new releases exist beyond the ones fetched
+
+    @property
+    def latest(self) -> Release | None:
+        return self.releases[0] if self.releases else None
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseReport:
+    statuses: tuple[ReleaseStatus, ...]
+    failures: tuple[AdapterFailure, ...] = field(default=())
+
+
+@dataclass(frozen=True, slots=True)
+class DetectionReport:
+    candidates: tuple[ReleaseCandidate, ...]
+    failures: tuple[AdapterFailure, ...] = field(default=())

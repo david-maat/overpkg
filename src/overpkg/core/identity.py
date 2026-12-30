@@ -15,7 +15,7 @@ from typing import Any, cast
 from overpkg.core.models import Installed, ToolIdentity
 
 # Keys of a curated entry that are not manager ids.
-META_KEYS = frozenset({"binaries", "smoke", "smoke_by"})
+META_KEYS = frozenset({"binaries", "smoke", "smoke_by", "github"})
 
 
 @cache

@@ -1,0 +1,159 @@
+"""Tests for the Releases tab of the Textual TUI."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import pytest
+from rich.text import Text
+from textual.app import App, ComposeResult
+from textual.pilot import Pilot
+from textual.widgets import DataTable, Input, Markdown, Static
+
+from overpkg.core.models import AdapterFailure, ReleaseReport
+from overpkg.tui.app import OverpkgApp
+from overpkg.tui.releases import Changelog, ReleasesPane
+from tests.fakes import FakeService, release_status, sample_inventory
+
+
+class _HostApp(App[None]):
+    def __init__(self, service: FakeService) -> None:
+        super().__init__()
+        self.service = service
+        self.opened: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        yield ReleasesPane(self.service)
+
+    def open_url(self, url: str, *, new_tab: bool = True) -> None:
+        self.opened.append(url)
+
+
+async def settle(pilot: Pilot[Any]) -> None:
+    await pilot.app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+@asynccontextmanager
+async def host(fake: FakeService) -> AsyncIterator[tuple[_HostApp, ReleasesPane, Pilot[None]]]:
+    app = _HostApp(fake)
+    async with app.run_test(size=(120, 40)) as pilot:
+        pane = app.query_one(ReleasesPane)
+        pane.load(sample_inventory())
+        await settle(pilot)
+        pane.query_one("#releases-table", DataTable).focus()
+        yield app, pane, pilot
+        await settle(pilot)
+
+
+def rows(pane: ReleasesPane) -> list[list[str]]:
+    table = pane.query_one("#releases-table", DataTable)
+    return [[str(c) for c in table.get_row_at(i)] for i in range(table.row_count)]
+
+
+def title(pane: ReleasesPane) -> str:
+    return str(pane.query_one("#release-title", Static).content)
+
+
+async def test_table_and_changelog_follow_the_cursor() -> None:
+    async with host(FakeService()) as (_app, pane, pilot):
+        assert [(r[1], r[5]) for r in rows(pane)] == [
+            ("cli/cli", "2 new"),
+            ("sharkdp/fd", "Up to date"),
+            ("junegunn/fzf", "Detected"),
+        ]
+        assert title(pane) == "cli/cli: 2 new releases since 2.80.0"
+        assert "Notes for v2.81.0" in pane.query_one(Changelog).source
+        await pilot.press("down", "down")
+        await settle(pilot)
+        assert title(pane) == "junegunn/fzf: Go build information"
+
+
+async def test_watch_a_detected_repository_keeps_it_selected() -> None:
+    fake = FakeService()
+    async with host(fake) as (_app, pane, pilot):
+        await pilot.press("down", "down", "w")
+        await settle(pilot)
+        assert ("watch_release", ("junegunn/fzf", None, False)) in fake.calls
+        assert "Detected" not in [r[5] for r in rows(pane)]
+        assert title(pane).startswith("junegunn/fzf: Latest release")
+
+
+async def test_add_by_typing() -> None:
+    fake = FakeService()
+    async with host(fake) as (_app, pane, pilot):
+        pane.query_one("#release-version", Input).value = "1.0"
+        repo = pane.query_one("#release-repo", Input)
+        repo.focus()
+        await pilot.press("o", "slash", "r", "enter")
+        await settle(pilot)
+        assert ("watch_release", ("o/r", "1.0", False)) in fake.calls
+        assert repo.value == ""
+
+
+async def test_failed_add_keeps_the_input() -> None:
+    fake = FakeService(fail_watch=ValueError("not found"))
+    async with host(fake) as (_app, pane, pilot):
+        repo = pane.query_one("#release-repo", Input)
+        repo.value = "o/r"
+        repo.focus()
+        await pilot.press("enter")
+        await settle(pilot)
+        assert repo.value == "o/r"
+        assert len(rows(pane)) == 3
+
+
+async def test_have_latest_unwatch_check_and_open() -> None:
+    fake = FakeService()
+    async with host(fake) as (app, pane, pilot):
+        await pilot.press("o", "i")
+        await settle(pilot)
+        assert app.opened == ["https://github.com/cli/cli/releases"]
+        assert ("set_release_version", ("cli/cli", None)) in fake.calls
+        assert title(pane) == "cli/cli: Up to date with v2.82.0"
+        await pilot.press("d")
+        await settle(pilot)
+        assert "cli/cli" not in [r[1] for r in rows(pane)]
+        # sharkdp/fd is linked to apt, so its version cannot be entered by hand.
+        await pilot.press("i", "c")
+        await settle(pilot)
+        assert fake.called().count("set_release_version") == 1
+        assert [arg for name, arg in fake.calls if name == "releases"][-1] is True
+
+
+async def test_github_text_is_not_markup() -> None:
+    report = ReleaseReport((release_status("o/r", "1", ["[red]v2[/nope]"], 1),))
+    async with host(FakeService(releases_result=report)) as (_app, pane, _pilot):
+        cell = pane.query_one("#releases-table", DataTable).get_row_at(0)[3]
+        assert isinstance(cell, Text) and cell.plain == "[red]v2[/nope]"
+
+
+@pytest.mark.parametrize(
+    ("href", "opened"), [("https://x.y/", ["https://x.y/"]), ("file:///etc/passwd", [])]
+)
+async def test_only_web_links_open(href: str, opened: list[str]) -> None:
+    async with host(FakeService()) as (app, pane, pilot):
+        changelog = pane.query_one(Changelog)
+        changelog.post_message(Markdown.LinkClicked(changelog, href))
+        await pilot.pause()
+        assert app.opened == opened
+
+
+async def test_app_loads_the_tab_and_survives_failures() -> None:
+    fake = FakeService(
+        releases_result=ReleaseReport((), (AdapterFailure("github", "o/r: offline"),))
+    )
+    app = OverpkgApp(lambda _sink: fake)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle(pilot)
+        await pilot.press("5")
+        await settle(pilot)
+        assert [r[5] for r in rows(app.query_one(ReleasesPane))] == ["Detected"]
+        assert any("o/r: offline" in n.message for n in app._notifications)
+        fake.fail_releases = RuntimeError("database is locked")
+        app.action_refresh()
+        await settle(pilot)
+        assert app.query_one("#packages-table", DataTable).row_count == 4
+        assert any("database is locked" in n.message for n in app._notifications)

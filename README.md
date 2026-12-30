@@ -34,14 +34,40 @@ overpkg migrate ripgrep --to cargo [--dry-run] [--yes]
 overpkg journal                   # past migrations
 overpkg undo [ID]                 # roll back a migration
 
+overpkg releases detect [--add]   # find software installed from GitHub releases
+overpkg releases add cli/cli      # watch a repository (--version, --pre)
+overpkg releases list             # watched repositories and their new releases
+overpkg releases log [REPO]       # changelogs of everything newer than what you have
+overpkg releases set REPO [VER]   # record your version when overpkg cannot read it
+overpkg releases remove REPO
+
 overpkg tui                       # needs python3-textual or overpkg[tui]
 overpkg gui                       # needs PySide6 or overpkg[gui]
 ```
 
-- Every command takes `--json`; mutating commands then also need `--yes` or `--dry-run`.
+- Every command takes `--json`; `upgrade`, `migrate` and `undo` then also need `--yes` or
+  `--dry-run`.
 - Exit code 1 means a manager couldn't be read or a step failed.
 - apt update info is only as fresh as your last `apt update`.
 - Changes are shown as a plan, simulated where possible, and run only after confirmation.
+
+## GitHub releases
+
+The Releases page (GUI), tab (TUI) and `overpkg releases` watch GitHub repositories and show
+the changelogs of every release newer than your copy. overpkg only reports these; you
+install them yourself.
+
+Detection suggests, without running anything:
+
+- `.deb` packages with a GitHub homepage that no apt repository offers
+- pipx, uv and cargo installs from a GitHub URL, and mise `github:`, `ubi:` and `aqua:` tools
+- Go binaries and AppImages that name their repository, and well-known tools by file name, in
+  `~/.local/bin`, `~/bin`, `~/Applications`, `~/AppImages` and `/usr/local/bin`
+
+The installed version is read again on every check where possible. Results are cached for an
+hour, and the GUI checks hourly while it is open. GitHub allows 60 anonymous requests an hour
+(one per repository); set `GITHUB_TOKEN` or `GH_TOKEN` to raise that or to watch private
+repositories.
 
 ## Root
 

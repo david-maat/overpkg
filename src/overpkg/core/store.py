@@ -9,13 +9,22 @@ import re
 import sqlite3
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
-from overpkg.core.models import JournalEntry, MigrationState, Op, Scope, Step
+from overpkg.core.models import (
+    JournalEntry,
+    MigrationState,
+    Op,
+    Release,
+    Scope,
+    Step,
+    WatchedRepo,
+)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _STEP_KEYS: frozenset[str] = frozenset(
     {"manager", "op", "name", "version", "scope", "needs_root", "reversible"}
@@ -128,12 +137,34 @@ def _to_v5(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE journal ADD COLUMN to_version TEXT")
 
 
+def _to_v6(conn: sqlite3.Connection) -> None:
+    """Create the GitHub release watch list and the cache of fetched releases."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS watched_repos("
+        "repo TEXT PRIMARY KEY COLLATE NOCASE, "
+        "name TEXT NOT NULL, "
+        "version TEXT, "
+        "seen TEXT, "
+        "manager TEXT, "
+        "package TEXT, "
+        "path TEXT, "
+        "prereleases INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS release_cache("
+        "repo TEXT PRIMARY KEY COLLATE NOCASE, "
+        "checked TEXT NOT NULL, "
+        "releases TEXT NOT NULL)"
+    )
+
+
 _MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _to_v1,
     _to_v2,
     _to_v3,
     _to_v4,
     _to_v5,
+    _to_v6,
 )
 
 
@@ -459,3 +490,84 @@ def journal_list(conn: sqlite3.Connection, limit: int = 50) -> list[JournalEntry
         ).fetchall(),
     )
     return [_row_to_entry(row) for row in rows]
+
+
+# --- GitHub release watch list ---------------------------------------------------------
+
+type _WatchRow = tuple[str, str, str | None, str | None, str | None, str | None, str | None, int]
+
+
+def watch_put(conn: sqlite3.Connection, watch: WatchedRepo) -> None:
+    """Add `watch`, replacing an existing entry for the same repository."""
+    conn.execute(
+        "INSERT OR REPLACE INTO watched_repos("
+        "repo, name, version, seen, manager, package, path, prereleases) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            watch.repo,
+            watch.name,
+            watch.version,
+            watch.seen,
+            watch.manager,
+            watch.package,
+            None if watch.path is None else str(watch.path),
+            int(watch.prereleases),
+        ),
+    )
+    conn.commit()
+
+
+def watch_list(conn: sqlite3.Connection) -> list[WatchedRepo]:
+    """Every watched repository, by name."""
+    rows = cast(
+        list[_WatchRow],
+        conn.execute(
+            "SELECT repo, name, version, seen, manager, package, path, prereleases "
+            "FROM watched_repos ORDER BY name COLLATE NOCASE, repo COLLATE NOCASE"
+        ).fetchall(),
+    )
+    return [
+        WatchedRepo(
+            repo, name, version, seen, manager, package, Path(path) if path else None, bool(pre)
+        )
+        for repo, name, version, seen, manager, package, path, pre in rows
+    ]
+
+
+def watch_remove(conn: sqlite3.Connection, repo: str) -> bool:
+    """Drop a repository and its cached releases. False when it was not watched."""
+    cur = conn.execute("DELETE FROM watched_repos WHERE repo = ?", (repo,))
+    conn.execute("DELETE FROM release_cache WHERE repo = ?", (repo,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def release_cache_put(
+    conn: sqlite3.Connection, repo: str, releases: Sequence[Release], checked: datetime
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO release_cache(repo, checked, releases) VALUES (?, ?, ?)",
+        (
+            repo,
+            checked.isoformat(timespec="seconds"),
+            json.dumps([asdict(r) for r in releases]),
+        ),
+    )
+    conn.commit()
+
+
+def release_cache_get(conn: sqlite3.Connection, repo: str) -> tuple[datetime, list[Release]] | None:
+    """When `repo` was last fetched and what it returned, or None. Unreadable rows are None."""
+    row = cast(
+        tuple[str, str] | None,
+        conn.execute(
+            "SELECT checked, releases FROM release_cache WHERE repo = ?", (repo,)
+        ).fetchone(),
+    )
+    if row is None:
+        return None
+    try:
+        items = cast(list[dict[str, Any]], json.loads(row[1]))
+        return datetime.fromisoformat(row[0]), [Release(**item) for item in items]
+    except (ValueError, TypeError):
+        return None  # only a cache: fetch again

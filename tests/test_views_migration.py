@@ -146,3 +146,9 @@ def test_migration_result_summary_lists_warnings_on_their_own_lines():
         "fd: done (All 0 steps succeeded, smoke test passed)",
         f"warning: {warning}",
     ]
+
+
+def test_metadata_keys_are_not_migration_targets() -> None:
+    curated = {"x": {"binaries": ["x"], "smoke_by": {}, "github": "o/x", "apt": "x", "cargo": "x"}}
+    [candidate] = migration_candidates([Installed("apt", "x", "1", Scope.SYSTEM)], curated)
+    assert candidate.targets == ("cargo",)
